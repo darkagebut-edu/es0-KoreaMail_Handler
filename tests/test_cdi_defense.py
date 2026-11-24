@@ -491,6 +491,414 @@ class TestStage2SendGate(unittest.TestCase):
             "<br><br><br>Line 3</div>",
         )
 
+    @unittest.skipUnless(NODE_BIN is not None, "node binary required for loginIpInfo dismissal tests")
+    def test_dismiss_login_ipinfo_overlay_in_both_cdr_and_send_scripts(self) -> None:
+        send_uri = (SCRIPTS_DIR / "send_approved_spec.mjs").resolve().as_uri() + "?lib=1"
+        read_uri = (SCRIPTS_DIR / "read_mail_cdr.mjs").resolve().as_uri() + "?lib=1"
+        js_test = f"""
+        const sendMod = await import({json.dumps(send_uri)});
+        const readMod = await import({json.dumps(read_uri)});
+
+        function makeMockEnv({{ present = true, throwInsideClose = false, pre600msHidden = false }} = {{}}) {{
+          const makeEl = (id, initClasses) => {{
+            const classes = new Set(initClasses);
+            const style = {{ display: "block", visibility: "visible" }};
+            return {{
+              id,
+              style,
+              classList: {{
+                contains: (c) => classes.has(c),
+                add: (c) => classes.add(c),
+                remove: (c) => classes.delete(c),
+                toArray: () => Array.from(classes),
+              }},
+            }};
+          }};
+
+          const els = present
+            ? {{
+                "login-ipinfo": makeEl(
+                  "login-ipinfo",
+                  pre600msHidden ? ["x-hidden", "false"] : ["false"]
+                ),
+                "login-ipinfo-overlay": makeEl(
+                  "login-ipinfo-overlay",
+                  pre600msHidden ? ["x-hidden"] : []
+                ),
+              }}
+            : {{}};
+
+          let cancelBubbleCalled = false;
+          let unguardedUndefinedEventError = null;
+
+          const win = {{
+            getComputedStyle: (el) => ({{
+              display:
+                el.classList.contains("x-hidden") || el.style.display === "none"
+                  ? "none"
+                  : el.style.display,
+              visibility: el.style.visibility,
+            }}),
+            CommonHandler: {{
+              // Exact kmmbox CommonHandler.cancelBubble behavior: throws if e is undefined!
+              cancelBubble(e) {{
+                const evt = e ? e : win.event;
+                if (evt.stopPropagation) evt.stopPropagation();
+                if (evt.cancelBubble != null) evt.cancelBubble = true;
+                cancelBubbleCalled = true;
+              }},
+            }},
+          }};
+
+          if (present) {{
+            win.loginIpInfo = {{
+              hold: true,
+              show() {{
+                els["login-ipinfo"].classList.remove("x-hidden");
+                els["login-ipinfo-overlay"].classList.remove("x-hidden");
+              }},
+              execute() {{
+                if (els["login-ipinfo"].classList.contains("false")) {{
+                  win.loginIpInfo.show();
+                }}
+              }},
+              close(event) {{
+                if (throwInsideClose) {{
+                  throw new Error("Simulated ExtJS error");
+                }}
+                try {{
+                  win.CommonHandler.cancelBubble(event);
+                }} catch (err) {{
+                  unguardedUndefinedEventError = String(err);
+                  throw err;
+                }}
+                if (!els["login-ipinfo"].classList.contains("x-hidden")) {{
+                  els["login-ipinfo"].classList.add("x-hidden");
+                  els["login-ipinfo-overlay"].classList.add("x-hidden");
+                }}
+              }},
+            }};
+          }}
+
+          const page = {{
+            async evaluate(fn) {{
+              const prevDoc = globalThis.document;
+              const prevWin = globalThis.window;
+              globalThis.document = {{
+                getElementById: (id) => els[id] || null,
+              }};
+              globalThis.window = win;
+              try {{
+                return await fn();
+              }} finally {{
+                globalThis.document = prevDoc;
+                globalThis.window = prevWin;
+              }}
+            }},
+          }};
+
+          return {{ page, els, win, getState: () => ({{ cancelBubbleCalled, unguardedUndefinedEventError }}) }};
+        }}
+
+        const results = [];
+        for (const [name, fn] of [["send", sendMod.dismissLoginIpInfoOverlay], ["read", readMod.dismissLoginIpInfoOverlay]]) {{
+          // Case 1: Active IP-change overlay with strict CommonHandler.cancelBubble(event)
+          const env1 = makeMockEnv({{ present: true, throwInsideClose: false }});
+          const r1 = await fn(env1.page);
+          results.push({{
+            name,
+            case: "active",
+            r1,
+            state: env1.getState(),
+            holdAfter: env1.win.loginIpInfo.hold,
+            ipClasses: env1.els["login-ipinfo"].classList.toArray(),
+            ovClasses: env1.els["login-ipinfo-overlay"].classList.toArray(),
+          }});
+
+          // Case 2: No overlay in DOM (normal same-IP session)
+          const env2 = makeMockEnv({{ present: false }});
+          const r2 = await fn(env2.page);
+          results.push({{ name, case: "absent", r2 }});
+
+          // Case 3: loginIpInfo.close throws, DOM fallback still hides both elements
+          const env3 = makeMockEnv({{ present: true, throwInsideClose: true }});
+          const r3 = await fn(env3.page);
+          results.push({{ name, case: "fallback", r3 }});
+
+          // Case 4: Pre-600ms call (starts with x-hidden + false) followed by deferred execute()/show()/removeClass('x-hidden')
+          const env4 = makeMockEnv({{ present: true, pre600msHidden: true }});
+          const r4 = await fn(env4.page);
+          env4.win.loginIpInfo.execute();
+          env4.win.loginIpInfo.show();
+          env4.els["login-ipinfo"].classList.remove("x-hidden");
+          env4.els["login-ipinfo-overlay"].classList.remove("x-hidden");
+          results.push({{
+            name,
+            case: "pre600ms_deferred",
+            r4,
+            ipComputedAfterShow: env4.win.getComputedStyle(env4.els["login-ipinfo"]).display,
+            ovComputedAfterShow: env4.win.getComputedStyle(env4.els["login-ipinfo-overlay"]).display,
+          }});
+        }}
+        console.log(JSON.stringify(results));
+        """
+        proc = subprocess.run(
+            [NODE_BIN, "--input-type=module", "-e", js_test],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        items = json.loads(proc.stdout.strip())
+        self.assertEqual(len(items), 8)
+        for item in items:
+            if item["case"] == "active":
+                self.assertEqual(item["r1"], {"dismissed": True, "stillVisible": False})
+                self.assertTrue(item["state"]["cancelBubbleCalled"])
+                self.assertIsNone(item["state"]["unguardedUndefinedEventError"])
+                self.assertFalse(item["holdAfter"])
+                self.assertIn("x-hidden", item["ipClasses"])
+                self.assertNotIn("false", item["ipClasses"])
+                self.assertIn("x-hidden", item["ovClasses"])
+            elif item["case"] == "absent":
+                self.assertEqual(item["r2"], {"dismissed": False, "stillVisible": False})
+            elif item["case"] == "fallback":
+                self.assertEqual(item["r3"], {"dismissed": True, "stillVisible": False})
+            elif item["case"] == "pre600ms_deferred":
+                self.assertEqual(item["r4"], {"dismissed": False, "stillVisible": False})
+                self.assertEqual(item["ipComputedAfterShow"], "none")
+                self.assertEqual(item["ovComputedAfterShow"], "none")
+
+        # Ensure read_mail_cdr.mjs still fails closed if invoked directly without ?out=
+        read_mjs = (SCRIPTS_DIR / "read_mail_cdr.mjs").resolve()
+        proc_no_out = subprocess.run(
+            [NODE_BIN, str(read_mjs)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertNotEqual(proc_no_out.returncode, 0)
+        self.assertIn("?out=", proc_no_out.stderr)
+
+    @unittest.skipUnless(NODE_BIN is not None, "node binary required for SKILL.md OTP Round 1 tests")
+    def test_skill_path_a_round1_otp_state_machine_and_js_syntax(self) -> None:
+        import re as _re
+
+        skill_md = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        js_blocks = _re.findall(r"```js\r?\n(.*?)```", skill_md, flags=_re.DOTALL)
+        self.assertGreaterEqual(len(js_blocks), 6)
+
+        round1_blocks = [b for b in js_blocks if "request OTP auth check" in b]
+        self.assertEqual(len(round1_blocks), 1)
+        round1_src = round1_blocks[0].replace("<taskSpaceId>", "53")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            # 1. Syntax-check every JS block in SKILL.md via `node --check`
+            for idx, blk in enumerate(js_blocks):
+                normalized = (
+                    blk.replace("<taskSpaceId>", "53")
+                    .replace("<ARTIFACT_DIR>", "C:/tmp/art")
+                    .replace("<rowIndex>", "0")
+                    .replace("<keyword>", "test")
+                    .replace("<목적지 폴더명>", "보관함")
+                )
+                chk_file = tmp_dir / f"skill_block_{idx}.mjs"
+                chk_file.write_text(normalized, encoding="utf-8")
+                chk = subprocess.run(
+                    [NODE_BIN, "--check", str(chk_file)],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=False,
+                )
+                self.assertEqual(chk.returncode, 0, f"Syntax error in SKILL.md js block {idx}: {chk.stderr}")
+
+            # 2. Execute SKILL.md Path A Round 1 verbatim across 4 live mail.korea.kr login.js scenarios
+            r1_module = tmp_dir / "round1_under_test.mjs"
+            r1_module.write_text(round1_src, encoding="utf-8")
+            r1_uri = r1_module.resolve().as_uri()
+
+            harness = f"""
+            const baseUri = {json.dumps(r1_uri)};
+
+            async function runScenario(scenario) {{
+              const logs = [];
+              const clicks = [];
+              let loadingPollsRemaining = scenario.loadingPolls ?? 0;
+              let dialogMsg = scenario.initialDialog ?? null;
+
+              const mockDom = {{
+                loadingDisplay: loadingPollsRemaining > 0 ? "block" : "none",
+                otpDisplay: scenario.otpDisplay,
+                otpVisibility: scenario.otpVisibility,
+                encVal: scenario.encVal,
+                hasGuideLink: scenario.hasGuideLink,
+                phones: scenario.phones,
+              }};
+
+              const mockPage = {{
+                async goto() {{}},
+                async waitForTimeout() {{}},
+                async waitForSelector() {{}},
+                async fill() {{}},
+                async url() {{ return "https://mail.korea.kr/"; }},
+                async click(sel) {{
+                  clicks.push(sel);
+                  if (sel === "#emailIdButton button" && loadingPollsRemaining === 0 && scenario.alertAfterAuth) {{
+                    dialogMsg = scenario.alertAfterAuth;
+                  }}
+                }},
+                async info() {{
+                  return dialogMsg ? {{ dialog: {{ message: dialogMsg }} }} : {{}};
+                }},
+                async acceptDialog() {{
+                  dialogMsg = null;
+                }},
+                async waitForFunction(fn) {{
+                  const prevDoc = globalThis.document;
+                  const prevGetCs = globalThis.getComputedStyle;
+                  globalThis.document = {{
+                    getElementById: (id) =>
+                      id === "loading" ? {{ style: {{ display: mockDom.loadingDisplay }} }} : null,
+                  }};
+                  globalThis.getComputedStyle = (el) => el.style;
+                  try {{
+                    while (!fn()) {{
+                      loadingPollsRemaining--;
+                      if (loadingPollsRemaining <= 0) {{
+                        mockDom.loadingDisplay = "none";
+                        if (scenario.otpDisplayAfterLoad !== undefined) {{
+                          mockDom.otpDisplay = scenario.otpDisplayAfterLoad;
+                        }}
+                        if (scenario.alertAfterLoad) {{
+                          dialogMsg = scenario.alertAfterLoad;
+                        }}
+                      }}
+                    }}
+                    return true;
+                  }} finally {{
+                    globalThis.document = prevDoc;
+                    globalThis.getComputedStyle = prevGetCs;
+                  }}
+                }},
+                async evaluate(fn) {{
+                  const prevDoc = globalThis.document;
+                  const prevGetCs = globalThis.getComputedStyle;
+                  const modalEl = {{ style: {{ display: mockDom.otpDisplay, visibility: mockDom.otpVisibility }} }};
+                  globalThis.getComputedStyle = (el) => el.style;
+                  globalThis.document = {{
+                    querySelector(sel) {{
+                      if (sel === "#otpInfo") return modalEl;
+                      if (sel === "#otpInfo-title") return {{ innerText: "title" }};
+                      if (sel === "#otpInfo-message") return {{ innerText: "msg" }};
+                      if (sel === "#encVal") return {{ value: mockDom.encVal }};
+                      if (sel.includes("otpHelp")) return mockDom.hasGuideLink ? {{}} : null;
+                      if (sel.startsWith('label[for=')) return {{ innerText: "010 - 31** - 23**" }};
+                      return null;
+                    }},
+                    querySelectorAll(sel) {{
+                      if (sel === 'input[name="sendPhone"]') return mockDom.phones;
+                      return [];
+                    }},
+                  }};
+                  try {{
+                    return await fn();
+                  }} finally {{
+                    globalThis.document = prevDoc;
+                    globalThis.getComputedStyle = prevGetCs;
+                  }}
+                }},
+              }};
+
+              globalThis.taskSpace = async (id) => ({{
+                spaceId: id,
+                page: () => mockPage,
+              }});
+              const origLog = console.log;
+              console.log = (s) => logs.push(s);
+              try {{
+                await import(`${{baseUri}}?id=darkagebut&run=${{scenario.name}}`);
+              }} finally {{
+                console.log = origLog;
+              }}
+              return {{ parsed: JSON.parse(logs[0]), clicks }};
+            }}
+
+            const singlePhoneHiddenInput = [
+              {{ id: "sendPhone_1", type: "checkbox", value: "1", checked: true }},
+            ];
+
+            // Scenario A: Slow single-phone SMS gateway (starts display:block + visibility:hidden while #loading is active, then hides & alerts)
+            const sA = await runScenario({{
+              name: "single_slow_sms",
+              loadingPolls: 3,
+              otpDisplay: "block",
+              otpVisibility: "hidden",
+              otpDisplayAfterLoad: "none",
+              encVal: "ENC_TOKEN_OK",
+              hasGuideLink: false,
+              phones: singlePhoneHiddenInput,
+              alertAfterLoad: "010 - 31** - 23** 으로 OTP 인증번호를 발송하였습니다.",
+            }});
+
+            // Scenario B: Single-phone ./otpsend.json fails AFTER #encVal was set by ./otpAuth.json
+            const sB = await runScenario({{
+              name: "single_otpsend_error",
+              loadingPolls: 1,
+              otpDisplay: "none",
+              otpVisibility: "hidden",
+              encVal: "ENC_FROM_OTPAUTH",
+              hasGuideLink: false,
+              phones: singlePhoneHiddenInput,
+              alertAfterLoad: "OTP 인증번호 요청 중 오류가 발생하였습니다.\\r\\n관리자에게 문의하여 주시기 바랍니다.",
+            }});
+
+            // Scenario C: Single-phone notRegistMobileOtp in ./otpsend.json (leaves display:block + visibility:hidden + guide link, no alert!)
+            const sC = await runScenario({{
+              name: "single_not_registered",
+              loadingPolls: 1,
+              otpDisplay: "block",
+              otpVisibility: "hidden",
+              encVal: "ENC_FROM_OTPAUTH",
+              hasGuideLink: true,
+              phones: singlePhoneHiddenInput,
+            }});
+
+            // Scenario D: Multi-phone user (modal visibly open with 2 radio buttons)
+            const sD = await runScenario({{
+              name: "multi_phone",
+              loadingPolls: 1,
+              otpDisplay: "block",
+              otpVisibility: "visible",
+              encVal: "ENC_MULTI",
+              hasGuideLink: false,
+              phones: [
+                {{ id: "sendPhone_1", type: "radio", value: "1", checked: true }},
+                {{ id: "sendPhone_2", type: "radio", value: "2", checked: false }},
+              ],
+            }});
+
+            console.log(JSON.stringify({{ sA, sB, sC, sD }}));
+            """
+            proc_r1 = subprocess.run(
+                [NODE_BIN, "--input-type=module", "-e", harness],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(proc_r1.returncode, 0, proc_r1.stderr)
+            res = json.loads(proc_r1.stdout.strip())
+
+            self.assertEqual(res["sA"]["parsed"]["status"], "OTP_SENT")
+            self.assertNotIn('#otpInfo a[onclick="otpNumberSend();"]', res["sA"]["clicks"])
+            self.assertEqual(res["sB"]["parsed"]["status"], "OTP_AUTH_ALERT")
+            self.assertEqual(res["sC"]["parsed"]["status"], "OTP_NOT_REGISTERED")
+            self.assertEqual(res["sD"]["parsed"]["status"], "OTP_MODAL_NEEDS_USER")
+
 
 if __name__ == "__main__":
     unittest.main()

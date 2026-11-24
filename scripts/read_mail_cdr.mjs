@@ -15,38 +15,42 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 
-const params = new URL(import.meta.url).searchParams;
-const outPathRaw = (params.get("out") || "").trim();
-const spaceIdParam = params.get("spaceId");
-const rowParam = params.get("row");
-const fixtureUrl = (params.get("fixtureUrl") || "").trim();
-const keepOpen = params.get("keepOpen") === "1";
+function parseInputs() {
+  const params = new URL(import.meta.url).searchParams;
+  const outPathRaw = (params.get("out") || "").trim();
+  const spaceIdParam = params.get("spaceId");
+  const rowParam = params.get("row");
+  const fixtureUrl = (params.get("fixtureUrl") || "").trim();
+  const keepOpen = params.get("keepOpen") === "1";
 
-if (!outPathRaw || !path.isAbsolute(outPathRaw)) {
-  throw new Error(
-    "Missing or non-absolute ?out=<absolute_json_path> query parameter. Raw mail data must never be printed to stdout."
-  );
-}
-
-if (fixtureUrl && !fixtureUrl.startsWith("file:///")) {
-  throw new Error("fixtureUrl must be a local file:/// URL when provided.");
-}
-
-const rowIndex =
-  rowParam !== null && rowParam !== "" ? Number.parseInt(rowParam, 10) : null;
-if (rowIndex !== null && (!Number.isInteger(rowIndex) || rowIndex < 0)) {
-  throw new Error(`Invalid ?row=${rowParam}: expected non-negative integer.`);
-}
-
-let requestedSpaceId = null;
-if (spaceIdParam !== null && spaceIdParam !== "") {
-  requestedSpaceId = Number.parseInt(spaceIdParam, 10);
-  if (!Number.isInteger(requestedSpaceId) || requestedSpaceId < 0) {
-    throw new Error(`Invalid ?spaceId=${spaceIdParam}: expected positive integer.`);
+  if (!outPathRaw || !path.isAbsolute(outPathRaw)) {
+    throw new Error(
+      "Missing or non-absolute ?out=<absolute_json_path> query parameter. Raw mail data must never be printed to stdout."
+    );
   }
-  if (requestedSpaceId === 0) {
-    throw new Error("Core Guardrail violation: refusing to access user-owned Space 0.");
+
+  if (fixtureUrl && !fixtureUrl.startsWith("file:///")) {
+    throw new Error("fixtureUrl must be a local file:/// URL when provided.");
   }
+
+  const rowIndex =
+    rowParam !== null && rowParam !== "" ? Number.parseInt(rowParam, 10) : null;
+  if (rowIndex !== null && (!Number.isInteger(rowIndex) || rowIndex < 0)) {
+    throw new Error(`Invalid ?row=${rowParam}: expected non-negative integer.`);
+  }
+
+  let requestedSpaceId = null;
+  if (spaceIdParam !== null && spaceIdParam !== "") {
+    requestedSpaceId = Number.parseInt(spaceIdParam, 10);
+    if (!Number.isInteger(requestedSpaceId) || requestedSpaceId < 0) {
+      throw new Error(`Invalid ?spaceId=${spaceIdParam}: expected positive integer.`);
+    }
+    if (requestedSpaceId === 0) {
+      throw new Error("Core Guardrail violation: refusing to access user-owned Space 0.");
+    }
+  }
+
+  return { outPathRaw, requestedSpaceId, rowIndex, fixtureUrl, keepOpen };
 }
 
 async function dismissDialogIfPresent(page) {
@@ -67,6 +71,54 @@ async function dismissDialogIfPresent(page) {
     throw err;
   }
   return null;
+}
+
+export async function dismissLoginIpInfoOverlay(page) {
+  return page.evaluate(() => {
+    const ipinfo = document.getElementById("login-ipinfo");
+    const overlay = document.getElementById("login-ipinfo-overlay");
+    const isShown = (el) => {
+      if (!el) return false;
+      const cs = window.getComputedStyle ? window.getComputedStyle(el) : el.style;
+      return (
+        cs?.display !== "none" &&
+        cs?.visibility !== "hidden" &&
+        !el.classList?.contains("x-hidden")
+      );
+    };
+    const wasVisible = isShown(ipinfo) || isShown(overlay);
+
+    if (window.loginIpInfo && typeof window.loginIpInfo === "object") {
+      window.loginIpInfo.hold = false;
+      if (typeof window.loginIpInfo.close === "function") {
+        try {
+          // CommonHandler.cancelBubble(e) dereferences e.stopPropagation without null check
+          window.loginIpInfo.close({
+            stopPropagation() {},
+            preventDefault() {},
+            cancelBubble: false,
+          });
+        } catch {}
+      }
+      // Prevent deferred 600ms execute() or banner-close callbacks from re-showing the modal
+      window.loginIpInfo.show = () => {};
+      window.loginIpInfo.execute = () => {};
+    }
+
+    for (const el of [ipinfo, overlay]) {
+      if (!el) continue;
+      el.classList?.remove("false");
+      el.classList?.add("x-hidden");
+      if (el.style) {
+        el.style.display = "none";
+      }
+    }
+
+    return {
+      dismissed: wasVisible,
+      stillVisible: isShown(ipinfo) || isShown(overlay),
+    };
+  });
 }
 
 async function ensureMailListTabVisible(page) {
@@ -136,6 +188,7 @@ async function openRowAndWaitForViewer(page, targetRow) {
 }
 
 async function executeMain() {
+  const { outPathRaw, requestedSpaceId, rowIndex, fixtureUrl, keepOpen } = parseInputs();
   let task;
   let createdTemporaryFixtureSpace = false;
 
@@ -173,6 +226,7 @@ async function executeMain() {
         await page.waitForLoadState();
         await page.waitForTimeout(300);
       }
+      await dismissLoginIpInfoOverlay(page);
       if (rowIndex !== null) {
         await openRowAndWaitForViewer(page, rowIndex);
       }
@@ -199,6 +253,9 @@ async function executeMain() {
         );
         return;
       }
+
+      // Auto-dismiss IP-change notice (#login-ipinfo-overlay / #login-ipinfo) so it cannot block row/tab clicks
+      await dismissLoginIpInfoOverlay(page);
 
       if (rowIndex !== null) {
         await openRowAndWaitForViewer(page, rowIndex);
@@ -833,4 +890,6 @@ async function executeMain() {
   }
 }
 
-await executeMain();
+if (new URL(import.meta.url).searchParams.get("lib") !== "1") {
+  await executeMain();
+}

@@ -2,7 +2,7 @@
 name: korea-mail-handling
 description: Automate and manage 공직자통합메일 (https://mail.korea.kr / https://kmmbox.korea.kr/mail/mainframe) via ego-browser entirely inside Antigravity (including smartphone Web Remote, zero external channels). Uses hybrid session reuse + Keep-Alive, dual-path in-session re-authentication (ID/OTP for single-smartphone Web Remote and 모바일 공무원증 QR for secondary screens), and a 2-stage CDI prompt-injection defense (Stage 1 CDR + Spotlighting via read_mail_cdr.mjs & cdr_sanitize.py; Stage 2 CaMeL/FIDES deterministic SHA-256 send gate via prepare_send_spec.py & send_approved_spec.mjs). Use when the user asks to check, search, summarize, draft, send, reply, forward, delete, organize, or keep alive 공직자통합메일.
 metadata:
-  version: "0.1.0"
+  version: "0.1.1"
 ---
 
 # korea-mail-handling (공직자통합메일)
@@ -110,6 +110,24 @@ console.log(
   })
 );
 if (isLoggedIn) {
+  await page.evaluate(() => {
+    if (window.loginIpInfo && typeof window.loginIpInfo === "object") {
+      window.loginIpInfo.hold = false;
+      try {
+        window.loginIpInfo.close?.({ stopPropagation() {}, preventDefault() {}, cancelBubble: false });
+      } catch {}
+      window.loginIpInfo.show = () => {};
+      window.loginIpInfo.execute = () => {};
+    }
+    for (const id of ["login-ipinfo", "login-ipinfo-overlay"]) {
+      const el = document.getElementById(id);
+      if (el) {
+        el.classList.remove("false");
+        el.classList.add("x-hidden");
+        el.style.display = "none";
+      }
+    }
+  });
   const hasMailViewerOpen = await page.evaluate(() =>
     Boolean(document.querySelector("iframe#mail-viewpanel-r3-iframe"))
   );
@@ -210,13 +228,34 @@ if ((await page.url()).includes("installSecurity")) {
   await page.waitForSelector("#emailId", { state: "visible", timeout: 10000 });
   await page.fill("#emailId", EMAIL_ID);
   await page.click("#emailIdButton button", { label: "request OTP auth check" });
-  await page.waitForTimeout(2000);
+
+  // Wait for ./otpAuth.json (and single-phone ./otpsend.json SMS gateway) #loading to finish + 100ms alert timer
+  const waitForOtpAjax = async (timeoutMs = 10000) => {
+    try {
+      await page.waitForTimeout(250);
+      await page.waitForFunction(
+        () => {
+          const loading = document.getElementById("loading");
+          return !loading || getComputedStyle(loading).display === "none";
+        },
+        undefined,
+        { timeout: timeoutMs }
+      );
+      await page.waitForTimeout(250);
+    } catch (err) {
+      if (err?.code !== "EGO_PAGE_DIALOG_OPENED" && err?.name !== "PageDialogOpenedError") {
+        // Proceed to dialog/modal inspection even on timeout
+      }
+    }
+  };
+  await waitForOtpAjax();
 
   const authAlert = await dismissDialogIfPresent(page);
   const readOtpModal = () =>
     page.evaluate(() => {
       const modal = document.querySelector("#otpInfo");
-      const visible = Boolean(modal && getComputedStyle(modal).display !== "none");
+      const cs = modal ? getComputedStyle(modal) : null;
+      const visible = Boolean(modal && cs.display !== "none" && cs.visibility !== "hidden");
       const title = document.querySelector("#otpInfo-title")?.innerText?.trim() || "";
       const message = document.querySelector("#otpInfo-message")?.innerText?.trim() || "";
       const hasEncVal = Boolean(document.querySelector("#encVal")?.value?.trim());
@@ -233,21 +272,31 @@ if ((await page.url()).includes("installSecurity")) {
 
   const modalState = await readOtpModal();
 
-  if (authAlert) {
+  if (
+    authAlert &&
+    modalState.hasEncVal &&
+    !modalState.visible &&
+    !modalState.hasGuideLink &&
+    /발송/.test(authAlert)
+  ) {
+    // Single registered phone: userOtpAuthCheck() -> sendOtpNumberProcess(..., false)
+    // auto-invoked otpNumberSend(), set #encVal, hid #otpInfo, and fired the sent alert.
+    console.log(JSON.stringify({ status: "OTP_SENT", taskSpaceId: task.spaceId, alertMsg: authAlert }));
+  } else if (authAlert) {
     console.log(JSON.stringify({ status: "OTP_AUTH_ALERT", taskSpaceId: task.spaceId, alertMsg: authAlert, modalState }));
-  } else if (modalState.visible && (!modalState.hasEncVal || modalState.hasGuideLink)) {
-    // notRegistMobileOtp returned by ./otpAuth.json (no #encVal set, guide link shown)
+  } else if (modalState.hasGuideLink || (modalState.visible && !modalState.hasEncVal)) {
+    // notRegistMobileOtp returned by ./otpAuth.json or ./otpsend.json (guide link shown)
     console.log(JSON.stringify({ status: "OTP_NOT_REGISTERED", taskSpaceId: task.spaceId, modalState }));
   } else if (modalState.visible && modalState.phones.length === 1) {
-    // Single registered phone -> click send immediately, then verify #otpInfo actually closed
+    // Fallback if #otpInfo remained visibly open with 1 phone -> click send, then wait & verify closed
     await page.click('#otpInfo a[onclick="otpNumberSend();"]', { label: "confirm send OTP" });
-    await page.waitForTimeout(1500);
+    await waitForOtpAjax();
     const sendAlert = await dismissDialogIfPresent(page);
     const postModal = await readOtpModal();
-    if (postModal.visible && postModal.hasGuideLink) {
-      // notRegistMobileOtp returned by ./otpsend.json (no alert fired, modal stays visible)
+    if (postModal.hasGuideLink) {
+      // notRegistMobileOtp returned by ./otpsend.json (no alert fired, guide link injected)
       console.log(JSON.stringify({ status: "OTP_NOT_REGISTERED", taskSpaceId: task.spaceId, modalState: postModal }));
-    } else if (!postModal.visible && postModal.hasEncVal) {
+    } else if (!postModal.visible && postModal.hasEncVal && (!sendAlert || /발송/.test(sendAlert))) {
       // Keep taskSpace open! Hidden #encVal in DOM is required for Round 2.
       console.log(JSON.stringify({ status: "OTP_SENT", taskSpaceId: task.spaceId, alertMsg: sendAlert }));
     } else {
@@ -326,6 +375,24 @@ console.log(
   })
 );
 if (loggedIn) {
+  await page.evaluate(() => {
+    if (window.loginIpInfo && typeof window.loginIpInfo === "object") {
+      window.loginIpInfo.hold = false;
+      try {
+        window.loginIpInfo.close?.({ stopPropagation() {}, preventDefault() {}, cancelBubble: false });
+      } catch {}
+      window.loginIpInfo.show = () => {};
+      window.loginIpInfo.execute = () => {};
+    }
+    for (const id of ["login-ipinfo", "login-ipinfo-overlay"]) {
+      const el = document.getElementById(id);
+      if (el) {
+        el.classList.remove("false");
+        el.classList.add("x-hidden");
+        el.style.display = "none";
+      }
+    }
+  });
   const hasMailViewerOpen = await page.evaluate(() =>
     Boolean(document.querySelector("iframe#mail-viewpanel-r3-iframe"))
   );
@@ -466,6 +533,24 @@ const url = await page.url();
 const loggedIn = url.startsWith("https://kmmbox.korea.kr/mail/") && !url.includes("login");
 console.log(JSON.stringify({ status: loggedIn ? "LOGGED_IN" : "LOGIN_INCOMPLETE", taskSpaceId: task.spaceId, url, dialogMsgs }));
 if (loggedIn) {
+  await page.evaluate(() => {
+    if (window.loginIpInfo && typeof window.loginIpInfo === "object") {
+      window.loginIpInfo.hold = false;
+      try {
+        window.loginIpInfo.close?.({ stopPropagation() {}, preventDefault() {}, cancelBubble: false });
+      } catch {}
+      window.loginIpInfo.show = () => {};
+      window.loginIpInfo.execute = () => {};
+    }
+    for (const id of ["login-ipinfo", "login-ipinfo-overlay"]) {
+      const el = document.getElementById(id);
+      if (el) {
+        el.classList.remove("false");
+        el.classList.add("x-hidden");
+        el.style.display = "none";
+      }
+    }
+  });
   const hasMailViewerOpen = await page.evaluate(() =>
     Boolean(document.querySelector("iframe#mail-viewpanel-r3-iframe"))
   );
@@ -532,6 +617,7 @@ See [`references/mail-operations.md`](references/mail-operations.md) for the ful
 | Element | Selector | Notes |
 | --- | --- | --- |
 | Mainframe URL (logged-in) | `https://kmmbox.korea.kr/mail/mainframe` | Fires JS `alert` if session expired (60+ min idle) |
+| IP-change notice overlay | `#login-ipinfo-overlay`, `#login-ipinfo` | Shown when login IP differs from previous IP; auto-dismissed via `window.loginIpInfo?.close({ stopPropagation() {}, preventDefault() {}, cancelBubble: false })` in `SKILL.md` (Step 1A & Login Round 2), `read_mail_cdr.mjs`, and `send_approved_spec.mjs` |
 | Official session-extend API | `POST /loginextend.json` | Called by `timeoutChecker.js`'s `logoutExtend()` & 55-min `timeOutConfirm`; returns `{"result":true}` when active, HTML when expired (used by `scripts/keepalive.mjs`) |
 | Session timer container / view | `#session-time`, `#session-time-view` | Currently disabled (`x-hidden`) in `timeoutChecker.js`; inspected optionally by `scripts/keepalive.mjs` |
 | Folder tree nodes | `tr.x-tree-action-id-{1,4,5,6,7,8,91,10} a[href="#"]` | `1`=받은, `4`=보낸, `5`=임시, `6`=예약, `7`=휴지통, `8`=내게쓴, `91`=스팸, `10`=내 메일함 (`[href="#"]` excludes `비우기`/`수신확인` links) |

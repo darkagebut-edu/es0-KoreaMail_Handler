@@ -319,6 +319,54 @@ async function dismissDialogs(page, maxDialogs = 4) {
   return dialogs;
 }
 
+export async function dismissLoginIpInfoOverlay(page) {
+  return page.evaluate(() => {
+    const ipinfo = document.getElementById("login-ipinfo");
+    const overlay = document.getElementById("login-ipinfo-overlay");
+    const isShown = (el) => {
+      if (!el) return false;
+      const cs = window.getComputedStyle ? window.getComputedStyle(el) : el.style;
+      return (
+        cs?.display !== "none" &&
+        cs?.visibility !== "hidden" &&
+        !el.classList?.contains("x-hidden")
+      );
+    };
+    const wasVisible = isShown(ipinfo) || isShown(overlay);
+
+    if (window.loginIpInfo && typeof window.loginIpInfo === "object") {
+      window.loginIpInfo.hold = false;
+      if (typeof window.loginIpInfo.close === "function") {
+        try {
+          // CommonHandler.cancelBubble(e) dereferences e.stopPropagation without null check
+          window.loginIpInfo.close({
+            stopPropagation() {},
+            preventDefault() {},
+            cancelBubble: false,
+          });
+        } catch {}
+      }
+      // Prevent deferred 600ms execute() or banner-close callbacks from re-showing the modal
+      window.loginIpInfo.show = () => {};
+      window.loginIpInfo.execute = () => {};
+    }
+
+    for (const el of [ipinfo, overlay]) {
+      if (!el) continue;
+      el.classList?.remove("false");
+      el.classList?.add("x-hidden");
+      if (el.style) {
+        el.style.display = "none";
+      }
+    }
+
+    return {
+      dismissed: wasVisible,
+      stillVisible: isShown(ipinfo) || isShown(overlay),
+    };
+  });
+}
+
 async function ensureMailListTabVisible(page) {
   const needsSwitch = await page.evaluate(() => {
     const listTab = document.getElementById("r3-tap-wrap__maillist");
@@ -577,6 +625,9 @@ async function executeMain() {
         return;
       }
     }
+
+    // Auto-dismiss IP-change notice (#login-ipinfo-overlay / #login-ipinfo) so it cannot block toolbar/grid clicks
+    await dismissLoginIpInfoOverlay(page);
 
     // Open compose / reply / replyall / forward
     if (spec.action === "compose") {
