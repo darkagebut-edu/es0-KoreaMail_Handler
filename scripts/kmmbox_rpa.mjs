@@ -29,9 +29,11 @@ import {
   DEFAULT_AGENT_SPACE_NAME,
   SERVER_DISCONNECTED_REASON,
   SESSION_RETENTION_NOTICE,
+  acquireForegroundLock,
   acquireWarmSession,
   ensureActiveKmmboxPage,
   finishWarmSpace,
+  releaseForegroundLock,
   resetFinishGuardForTests,
   resolveStateFilePath,
   writeSessionState,
@@ -72,6 +74,21 @@ const SYSTEM_FOLDER_ALIASES = new Map([
   ["내게보낸메일함", 8],
   ["spam", 91],
   ["스팸메일함", 91],
+]);
+
+const SYSTEM_GROUP_ALIASES = new Map([
+  ["전체 주소록", -1],
+  ["전체주소록", -1],
+  ["개인주소록", -1],
+  ["개인 주소록", -1],
+  ["전체", -1],
+  ["all", -1],
+  ["자주쓰는 주소", -2],
+  ["자주쓰는주소", -2],
+  ["자주 쓰는 주소", -2],
+  ["important", -2],
+  ["미지정", -3],
+  ["ungrouped", -3],
 ]);
 
 export function sanitizeMetadataString(val) {
@@ -341,6 +358,117 @@ async function syncExtJsMailUi(page, { reloadTree = false, reloadList = true } =
   }
 }
 
+async function syncExtJsMailListView(page, targetFolder, requestParams, listResult) {
+  try {
+    await page.evaluate(
+      async ({ folder, params, mails, totalCount, unseenCount }) => {
+        if (typeof window.__rpaSyncMailList === "function") {
+          window.__rpaSyncMailList({ folder, params, mails, totalCount, unseenCount });
+          return;
+        }
+        const store = window.Handler?.mailListGroupStore;
+        const panel = window.MailListPanel;
+        if (!store && !panel) return;
+
+        if (typeof panel?.show === "function") {
+          try {
+            panel.show();
+          } catch {}
+        }
+
+        const safeAttrs = {
+          id: folder.folderUid,
+          actionType: folder.actionType ?? 0,
+          folderType: folder.folderType ?? 0,
+          text: folder.name,
+          msgNum: unseenCount ?? 0,
+          totalMsgNum: totalCount ?? 0,
+        };
+
+        const waitStoreLoad = () =>
+          new Promise((resolve) => {
+            if (!store || typeof store.on !== "function" || typeof store.un !== "function") {
+              resolve();
+              return;
+            }
+            let settled = false;
+            const done = () => {
+              if (settled) return;
+              settled = true;
+              try {
+                store.un("load", done);
+                store.un("exception", done);
+              } catch {}
+              resolve();
+            };
+            try {
+              store.on("load", done);
+              store.on("exception", done);
+            } catch {
+              resolve();
+              return;
+            }
+            setTimeout(done, 1200);
+          });
+
+        const base = {
+          method: params.method,
+          allFolder: params.allFolder,
+          folderUid: params.folderUid,
+          folderType: params.folderType,
+          filterField: params.filterField,
+          filterKey: params.filterKey,
+          searchField: params.searchField,
+          searchWord: params.searchWord,
+          periodStart: params.periodStart,
+          periodLimit: params.periodLimit,
+          searchContent: params.searchContent,
+          searchAdrTo: params.searchAdrTo,
+          searchAdrFrom: params.searchAdrFrom,
+          searchAttachName: params.searchAttachName,
+          searchSubjectWord: params.searchSubjectWord,
+        };
+
+        if (typeof panel?.initList === "function" && params.start === 0) {
+          const loadWait = waitStoreLoad();
+          try {
+            panel.initList(
+              folder.folderUid,
+              folder.actionType ?? null,
+              folder.folderType ?? 0,
+              folder.name || "메일함",
+              base,
+              safeAttrs
+            );
+            await loadWait;
+            return;
+          } catch {}
+        }
+
+        if (store && typeof store.load === "function") {
+          const loadWait = waitStoreLoad();
+          store.baseParams = base;
+          store.sortInfo = { field: params.sort || "timeMillis", direction: params.dir || "DESC" };
+          try {
+            store.proxy?.getConnection?.()?.abort?.();
+          } catch {}
+          store.load({ params: { start: params.start, limit: params.limit } });
+          await loadWait;
+        }
+      },
+      {
+        folder: targetFolder,
+        params: requestParams,
+        mails: listResult.mails,
+        totalCount: listResult.totalCount,
+        unseenCount: listResult.unseenCount,
+      }
+    );
+  } catch {
+    // Non-fatal UI sync best-effort
+  }
+}
+
 async function syncExtJsCardUi(page, { reloadGroups = false, reloadCards = true } = {}) {
   try {
     await page.evaluate(
@@ -395,6 +523,29 @@ async function fetchAllFolders(page) {
     };
   };
 
+  const ingestInlineCustomChildren = async (children, parentUid, parentPath, depth) => {
+    if (!Array.isArray(children) || depth > 10) return;
+    for (const ch of children) {
+      const chEntry = normalizeNode(ch, parentUid, parentPath, true);
+      if (!chEntry || chEntry.folderUid <= 0) continue;
+      if (!byUid.has(chEntry.folderUid)) {
+        byUid.set(chEntry.folderUid, chEntry);
+        customFolders.push(chEntry);
+      }
+      if (Array.isArray(ch.children) && ch.children.length > 0) {
+        visitedTreeNodes.add(chEntry.folderUid);
+        await ingestInlineCustomChildren(
+          ch.children,
+          chEntry.folderUid,
+          chEntry.path,
+          depth + 1
+        );
+      } else if (!chEntry.leaf) {
+        await walkCustomChildren(chEntry.folderUid, chEntry.path, depth + 1);
+      }
+    }
+  };
+
   const walkCustomChildren = async (nodeId, parentPath, depth) => {
     if (depth > 10 || visitedTreeNodes.has(nodeId)) return;
     visitedTreeNodes.add(nodeId);
@@ -416,16 +567,13 @@ async function fetchAllFolders(page) {
         customFolders.push(entry);
       }
       if (Array.isArray(raw.children) && raw.children.length > 0) {
-        for (const ch of raw.children) {
-          const chEntry = normalizeNode(ch, entry.folderUid, entry.path, true);
-          if (chEntry && chEntry.folderUid > 0 && !byUid.has(chEntry.folderUid)) {
-            byUid.set(chEntry.folderUid, chEntry);
-            customFolders.push(chEntry);
-          }
-          if (chEntry && !chEntry.leaf) {
-            await walkCustomChildren(chEntry.folderUid, chEntry.path, depth + 1);
-          }
-        }
+        visitedTreeNodes.add(entry.folderUid);
+        await ingestInlineCustomChildren(
+          raw.children,
+          entry.folderUid,
+          entry.path,
+          depth + 1
+        );
       } else if (!entry.leaf) {
         await walkCustomChildren(entry.folderUid, entry.path, depth + 1);
       }
@@ -444,16 +592,7 @@ async function fetchAllFolders(page) {
         sawMinusFive = true;
         if (Array.isArray(raw.children) && raw.children.length > 0) {
           visitedTreeNodes.add(-5);
-          for (const ch of raw.children) {
-            const chEntry = normalizeNode(ch, 0, "", true);
-            if (chEntry && chEntry.folderUid > 0 && !byUid.has(chEntry.folderUid)) {
-              byUid.set(chEntry.folderUid, chEntry);
-              customFolders.push(chEntry);
-            }
-            if (chEntry && !chEntry.leaf) {
-              await walkCustomChildren(chEntry.folderUid, chEntry.path, 1);
-            }
-          }
+          await ingestInlineCustomChildren(raw.children, 0, "", 1);
         }
         continue;
       }
@@ -590,11 +729,22 @@ function resolveFolder(tree, { folderUid, folderName, defaultToInbox = true, for
     );
   }
 
-  // 2. Case-insensitive custom folder match
-  const ciCustom = tree.customFolders.filter(
-    (f) => f.path.toLowerCase() === lower || f.name.toLowerCase() === lower
-  );
-  if (ciCustom.length === 1) return ciCustom[0];
+  // 2. Case-insensitive custom folder match (preserving AMBIGUOUS_FOLDER_MATCH on sibling collisions)
+  const ciCustomPath = tree.customFolders.filter((f) => f.path.toLowerCase() === lower);
+  if (ciCustomPath.length === 1) return ciCustomPath[0];
+
+  const ciCustomName = tree.customFolders.filter((f) => f.name.toLowerCase() === lower);
+  if (ciCustomName.length === 1) return ciCustomName[0];
+  if (ciCustomName.length > 1) {
+    throw new RpaEscalationError(
+      "AMBIGUOUS_FOLDER_MATCH",
+      `동일한 이름(대소문자 무시)의 사용자 메일함 '${rawName}'이(가) 여러 상위 폴더에 존재합니다. 전체 경로(path) 또는 folderUid를 지정해 주세요.`,
+      {
+        candidates: ciCustomName,
+        availableFolders: buildMovableAvailableFolders(tree),
+      }
+    );
+  }
 
   // 3. System folder alias or exact name match
   const sysAction = SYSTEM_FOLDER_ALIASES.get(lower) ?? SYSTEM_FOLDER_ALIASES.get(rawName);
@@ -624,6 +774,11 @@ function resolveFolder(tree, { folderUid, folderName, defaultToInbox = true, for
     ? [...tree.customFolders, ...tree.systemFolders.filter((f) => [1, 7, 8, 91].includes(f.actionType))]
     : tree.allFolders;
   const candidates = computeFolderCandidates(rawName, pool);
+  const slashIdx = rawName.lastIndexOf("/");
+  const createHint =
+    slashIdx > 0 && slashIdx < rawName.length - 1
+      ? `하위 메일함 생성이 필요하면 사용자 확인 후 create_folder(parentFolder='${rawName.slice(0, slashIdx)}', folderName='${rawName.slice(slashIdx + 1)}') 호출`
+      : `신규 메일함 생성이 필요하면 사용자 확인 후 create_folder(folderName='${rawName}') 호출`;
   throw new RpaEscalationError(
     "FOLDER_NOT_FOUND",
     `메일함 '${rawName}'을(를) 찾을 수 없습니다.`,
@@ -634,7 +789,7 @@ function resolveFolder(tree, { folderUid, folderName, defaultToInbox = true, for
         requestedFolder: rawName,
         suggestedActions: [
           "유사 메일함 후보(candidates) 또는 기존 메일함(availableFolders) 중 이동할 대상인지 사용자에게 확인",
-          `신규 메일함 생성이 필요하면 사용자 확인 후 create_folder(folderName='${rawName}') 호출`,
+          createHint,
         ],
       },
     }
@@ -690,8 +845,8 @@ async function queryMailboxList(
     allFolder: fuid > 0 ? false : fuid === -2 ? false : true,
     folderUid: fuid,
     folderType: targetFolder.folderType ?? 0,
-    filterField: unreadOnly || fuid === -1 ? "isSeen" : "",
-    filterKey: unreadOnly || fuid === -1 ? 0 : "",
+    filterField: unreadOnly ? "isSeen" : "",
+    filterKey: unreadOnly ? 0 : "",
     searchField: cleanKeyword ? fieldsArr : "",
     searchWord: cleanKeyword,
     periodStart,
@@ -734,6 +889,7 @@ async function queryMailboxList(
     start: params.start,
     limit: params.limit,
     mails,
+    requestParams: params,
   };
 }
 
@@ -768,17 +924,27 @@ async function resolveTargetMailItems(page, tree, args, { needMetadataPreview = 
   );
 
   if (explicitMailUids.length > 0) {
-    let previewMap = new Map();
+    const previewMap = new Map();
     if (needMetadataPreview || (explicitFolderUids.length === 0 && sourceFolder.folderUid === -1)) {
-      const listed = await queryMailboxList(page, sourceFolder, {
-        unreadOnly: Boolean(args.unreadOnly),
-        keyword: args.keyword || args.searchWord || "",
-        searchField: args.searchField || "subject",
-        start: 0,
-        limit: 100,
-      });
-      for (const m of listed.mails) {
-        previewMap.set(m.mailUid, m);
+      const targetSet = new Set(explicitMailUids);
+      let cursor = 0;
+      for (let pageIdx = 0; pageIdx < 5; pageIdx++) {
+        const listed = await queryMailboxList(page, sourceFolder, {
+          unreadOnly: Boolean(args.unreadOnly),
+          keyword: args.keyword || args.searchWord || "",
+          searchField: args.searchField || "subject",
+          periodDays: args.periodDays,
+          start: cursor,
+          limit: 100,
+        });
+        for (const m of listed.mails) {
+          previewMap.set(m.mailUid, m);
+        }
+        const foundAll = [...targetSet].every((uid) => previewMap.has(uid));
+        cursor += listed.mails.length;
+        if (foundAll || listed.mails.length === 0 || cursor >= listed.totalCount) {
+          break;
+        }
       }
     }
 
@@ -789,6 +955,13 @@ async function resolveTargetMailItems(page, tree, args, { needMetadataPreview = 
         (explicitFolderUids.length === 1 ? explicitFolderUids[0] : null) ??
         meta?.folderUid ??
         sourceFolder.folderUid;
+      if (!Number.isInteger(fuid) || fuid <= 0) {
+        throw new RpaEscalationError(
+          "MISSING_SOURCE_FOLDER_UID",
+          `전체메일함에서 mailUid(${muid})의 원본 메일함 UID를 확인할 수 없습니다. folderUids 또는 원본 folder를 명시해 주세요.`,
+          { details: { mailUid: muid, sourceFolder: sourceFolder.name } }
+        );
+      }
       return {
         mailUid: muid,
         folderUid: fuid,
@@ -805,24 +978,52 @@ async function resolveTargetMailItems(page, tree, args, { needMetadataPreview = 
     if (rowIndices.some((r) => r < 0)) {
       throw new RpaEscalationError("NO_MATCHING_MAIL", "유효하지 않은 메일 행 번호(음수)입니다.");
     }
-    const listed = await queryMailboxList(page, sourceFolder, {
-      unreadOnly: Boolean(args.unreadOnly),
-      keyword: args.keyword || args.searchWord || "",
-      searchField: args.searchField || "subject",
-      periodDays: args.periodDays,
-      start: 0,
-      limit: Math.min(100, Math.max(20, maxRow + 1)),
-    });
-    const missingRows = rowIndices.filter((r) => r >= listed.mails.length);
-    if (listed.mails.length === 0 || missingRows.length > 0) {
+
+    const byRowIndex = new Map();
+    let totalAvailable = 0;
+    if (maxRow < 100) {
+      const listed = await queryMailboxList(page, sourceFolder, {
+        unreadOnly: Boolean(args.unreadOnly),
+        keyword: args.keyword || args.searchWord || "",
+        searchField: args.searchField || "subject",
+        periodDays: args.periodDays,
+        start: 0,
+        limit: Math.min(100, Math.max(20, maxRow + 1)),
+      });
+      totalAvailable = listed.totalCount;
+      for (const m of listed.mails) {
+        byRowIndex.set(m.rowIndex, m);
+      }
+    } else {
+      const pageStarts = [...new Set(rowIndices.map((r) => Math.floor(r / 100) * 100))].sort(
+        (a, b) => a - b
+      );
+      for (const pStart of pageStarts) {
+        const listed = await queryMailboxList(page, sourceFolder, {
+          unreadOnly: Boolean(args.unreadOnly),
+          keyword: args.keyword || args.searchWord || "",
+          searchField: args.searchField || "subject",
+          periodDays: args.periodDays,
+          start: pStart,
+          limit: 100,
+        });
+        totalAvailable = Math.max(totalAvailable, listed.totalCount);
+        for (const m of listed.mails) {
+          byRowIndex.set(m.rowIndex, m);
+        }
+      }
+    }
+
+    const missingRows = rowIndices.filter((r) => !byRowIndex.has(r));
+    if (byRowIndex.size === 0 || missingRows.length > 0) {
       throw new RpaEscalationError(
         "NO_MATCHING_MAIL",
-        `요청한 행 번호(${rowIndices.join(", ")})에 해당하는 메일이 없습니다 (현재 조회된 건수: ${listed.mails.length}).`,
+        `요청한 행 번호(${rowIndices.join(", ")})에 해당하는 메일이 없습니다 (전체 건수: ${totalAvailable}).`,
         {
           details: {
             requestedRowIndices: rowIndices,
             missingRowIndices: missingRows,
-            availableCount: listed.mails.length,
+            availableCount: totalAvailable,
             folder: sourceFolder.name,
           },
         }
@@ -831,8 +1032,8 @@ async function resolveTargetMailItems(page, tree, args, { needMetadataPreview = 
     const seenUids = new Set();
     const items = [];
     for (const r of rowIndices) {
-      const m = listed.mails[r];
-      if (!seenUids.has(m.mailUid)) {
+      const m = byRowIndex.get(r);
+      if (m && !seenUids.has(m.mailUid)) {
         seenUids.add(m.mailUid);
         items.push(m);
       }
@@ -841,22 +1042,32 @@ async function resolveTargetMailItems(page, tree, args, { needMetadataPreview = 
   }
 
   if (args.matchAllFiltered === true && (args.keyword || args.searchWord || args.unreadOnly)) {
-    const listed = await queryMailboxList(page, sourceFolder, {
-      unreadOnly: Boolean(args.unreadOnly),
-      keyword: args.keyword || args.searchWord || "",
-      searchField: args.searchField || "subject",
-      periodDays: args.periodDays,
-      start: 0,
-      limit: Math.min(100, Number(args.limit) || 50),
-    });
-    if (listed.mails.length === 0) {
+    const maxWanted = Math.min(500, Math.max(1, Number(args.limit) || 50));
+    const collected = [];
+    let cursor = 0;
+    while (collected.length < maxWanted) {
+      const pageLimit = Math.min(100, maxWanted - collected.length);
+      const listed = await queryMailboxList(page, sourceFolder, {
+        unreadOnly: Boolean(args.unreadOnly),
+        keyword: args.keyword || args.searchWord || "",
+        searchField: args.searchField || "subject",
+        periodDays: args.periodDays,
+        start: cursor,
+        limit: pageLimit,
+      });
+      if (listed.mails.length === 0) break;
+      collected.push(...listed.mails);
+      cursor += listed.mails.length;
+      if (cursor >= listed.totalCount || listed.mails.length < pageLimit) break;
+    }
+    if (collected.length === 0) {
       throw new RpaEscalationError(
         "NO_MATCHING_MAIL",
         "조건과 일치하는 메일이 없습니다.",
         { details: { folder: sourceFolder.name } }
       );
     }
-    return { sourceFolder, items: listed.mails };
+    return { sourceFolder, items: collected };
   }
 
   throw new RpaEscalationError(
@@ -871,6 +1082,37 @@ async function fetchAllGroups(page) {
   const userGroups = [];
   const byUid = new Map();
   const visited = new Set();
+
+  const ingestInlineGroupChildren = async (children, parentUid, parentPath, depth) => {
+    if (!Array.isArray(children) || depth > 8) return;
+    for (const ch of children) {
+      const chUid = Number.parseInt(String(ch.id ?? ch.grpUid), 10);
+      if (!Number.isInteger(chUid)) continue;
+      const chName = sanitizeMetadataString(ch.text ?? ch.grpName ?? "");
+      const chLeaf = ch.leaf !== false;
+      const chPath = parentPath && chUid > 0 ? `${parentPath}/${chName}` : chName;
+      const chEntry = {
+        grpUid: chUid,
+        grpName: chName,
+        path: chPath,
+        parentGrpUid: parentUid,
+        contactCount: Number.parseInt(String(ch.msgNum ?? ch.cnt ?? 0), 10) || 0,
+        leaf: chLeaf,
+        hasSubgroups: !chLeaf,
+      };
+      if (!byUid.has(chUid)) {
+        byUid.set(chUid, chEntry);
+        if (chUid > 0) userGroups.push(chEntry);
+        else if (chUid < 0) systemGroups.push(chEntry);
+      }
+      if (Array.isArray(ch.children) && ch.children.length > 0) {
+        visited.add(chUid);
+        await ingestInlineGroupChildren(ch.children, chUid, chPath, depth + 1);
+      } else if (!chLeaf && chUid > 0) {
+        await walkGroupNode(chUid, chUid, chPath, depth + 1);
+      }
+    }
+  };
 
   const walkGroupNode = async (nodeId, parentGrpUid, parentPath, depth) => {
     if (depth > 8 || visited.has(nodeId)) return;
@@ -908,26 +1150,8 @@ async function fetchAllGroups(page) {
       }
 
       if (Array.isArray(raw.children) && raw.children.length > 0) {
-        for (const ch of raw.children) {
-          const chUid = Number.parseInt(String(ch.id ?? ch.grpUid), 10);
-          if (!Number.isInteger(chUid) || byUid.has(chUid)) continue;
-          const chName = sanitizeMetadataString(ch.text ?? ch.grpName ?? "");
-          const chLeaf = ch.leaf !== false;
-          const chEntry = {
-            grpUid: chUid,
-            grpName: chName,
-            path: `${fullPath}/${chName}`,
-            parentGrpUid: grpUid,
-            contactCount: Number.parseInt(String(ch.msgNum ?? ch.cnt ?? 0), 10) || 0,
-            leaf: chLeaf,
-            hasSubgroups: !chLeaf,
-          };
-          byUid.set(chUid, chEntry);
-          if (chUid > 0) userGroups.push(chEntry);
-          if (!chLeaf && chUid > 0) {
-            await walkGroupNode(chUid, chUid, chEntry.path, depth + 1);
-          }
-        }
+        visited.add(grpUid);
+        await ingestInlineGroupChildren(raw.children, grpUid, fullPath, depth + 1);
       } else if (grpUid > 0 && !leaf) {
         await walkGroupNode(grpUid, grpUid, fullPath, depth + 1);
       }
@@ -986,6 +1210,8 @@ function resolveUserGroup(groupTree, { grpUid, grpName, allowSystem = false }) {
     );
   }
 
+  const nameLower = nameTrimmed.toLowerCase();
+
   const byPath = groupTree.userGroups.filter((g) => g.path === nameTrimmed);
   if (byPath.length === 1) return byPath[0];
 
@@ -994,15 +1220,55 @@ function resolveUserGroup(groupTree, { grpUid, grpName, allowSystem = false }) {
   if (byExactName.length > 1) {
     throw new RpaEscalationError(
       "AMBIGUOUS_GROUP_MATCH",
-      `동일한 이름의 주소록 그룹 '${nameTrimmed}'이(가) 복수 존재합니다. grpUid를 지정해 주세요.`,
+      `동일한 이름의 주소록 그룹 '${nameTrimmed}'이(가) 복수 존재합니다. 전체 경로(path) 또는 grpUid를 지정해 주세요.`,
       { candidates: byExactName }
     );
   }
 
-  const ciMatches = groupTree.userGroups.filter(
-    (g) => g.grpName.toLowerCase() === nameTrimmed.toLowerCase()
-  );
+  const ciPathMatches = groupTree.userGroups.filter((g) => g.path.toLowerCase() === nameLower);
+  if (ciPathMatches.length === 1) return ciPathMatches[0];
+
+  const ciMatches = groupTree.userGroups.filter((g) => g.grpName.toLowerCase() === nameLower);
   if (ciMatches.length === 1) return ciMatches[0];
+  if (ciMatches.length > 1) {
+    throw new RpaEscalationError(
+      "AMBIGUOUS_GROUP_MATCH",
+      `동일한 이름(대소문자 무시)의 주소록 그룹 '${nameTrimmed}'이(가) 복수 존재합니다. 전체 경로(path) 또는 grpUid를 지정해 주세요.`,
+      { candidates: ciMatches }
+    );
+  }
+
+  // Check system groups ('전체 주소록'=-1, '자주쓰는 주소'=-2, '미지정'=-3) after user groups
+  const sysAliasUid = SYSTEM_GROUP_ALIASES.get(nameLower) ?? SYSTEM_GROUP_ALIASES.get(nameTrimmed);
+  const sysTreeHit = groupTree.systemGroups.find(
+    (g) => g.grpName.toLowerCase() === nameLower
+  );
+  const resolvedSysUid = sysTreeHit?.grpUid ?? sysAliasUid;
+  if (resolvedSysUid !== undefined) {
+    if (allowSystem) {
+      return (
+        groupTree.byUid.get(resolvedSysUid) || {
+          grpUid: resolvedSysUid,
+          grpName:
+            resolvedSysUid === -1
+              ? "전체 주소록"
+              : resolvedSysUid === -2
+                ? "자주쓰는 주소"
+                : "미지정",
+          path: "",
+          parentGrpUid: -1,
+          contactCount: 0,
+          leaf: true,
+          hasSubgroups: false,
+        }
+      );
+    }
+    throw new RpaEscalationError(
+      "SYSTEM_GROUP_PROTECTED",
+      `기본 시스템 주소록 그룹('${nameTrimmed}', grpUid=${resolvedSysUid})은 변경하거나 삭제할 수 없습니다.`,
+      { details: { grpUid: resolvedSysUid, grpName: nameTrimmed } }
+    );
+  }
 
   throw new RpaEscalationError(
     "GROUP_NOT_FOUND",
@@ -1052,11 +1318,34 @@ async function queryContactsInGroup(
   };
 }
 
+async function fetchPaginatedContacts(
+  page,
+  { grpUid = -1, keyword = "", searchField = ["userName", "email"], maxTotal = 2000 } = {}
+) {
+  const all = [];
+  let cursor = 0;
+  while (all.length < maxTotal) {
+    const pageLimit = Math.min(200, maxTotal - all.length);
+    const listed = await queryContactsInGroup(page, {
+      grpUid,
+      keyword,
+      searchField,
+      start: cursor,
+      limit: pageLimit,
+    });
+    if (listed.contacts.length === 0) break;
+    all.push(...listed.contacts);
+    cursor += listed.contacts.length;
+    if (cursor >= listed.totalCount || listed.contacts.length < pageLimit) break;
+  }
+  return all;
+}
+
 async function resolveContactsForAction(page, { grpUid = -1, cardUidsRaw, name, email, query }) {
   const explicitCardUids = normalizeIntArray(cardUidsRaw);
   if (explicitCardUids.length > 0) {
-    const listed = await queryContactsInGroup(page, { grpUid, start: 0, limit: 200 });
-    const byId = new Map(listed.contacts.map((c) => [c.cardUid, c]));
+    const contacts = await fetchPaginatedContacts(page, { grpUid, maxTotal: 2000 });
+    const byId = new Map(contacts.map((c) => [c.cardUid, c]));
     const resolved = explicitCardUids.map(
       (uid) => byId.get(uid) || { cardUid: uid, grpUid, userName: null, email: null, tel: null }
     );
@@ -1073,16 +1362,14 @@ async function resolveContactsForAction(page, { grpUid = -1, cardUidsRaw, name, 
     );
   }
 
-  const listed = await queryContactsInGroup(page, {
+  let matches = await fetchPaginatedContacts(page, {
     grpUid,
     keyword: targetQuery,
     searchField: ["userName", "email", "tel"],
-    start: 0,
-    limit: 200,
+    maxTotal: 2000,
   });
 
   // Narrow by exact match if name/email provided, else use search results
-  let matches = listed.contacts;
   if (targetEmail) {
     const exactEmail = matches.filter((c) => c.email.toLowerCase() === targetEmail);
     if (exactEmail.length > 0) matches = exactEmail;
@@ -1131,7 +1418,7 @@ async function dispatchOperation(op, page, args) {
         defaultToInbox: true,
         forMoveTarget: false,
       });
-      const result = await queryMailboxList(page, targetFolder, {
+      const { requestParams, ...publicResult } = await queryMailboxList(page, targetFolder, {
         unreadOnly: Boolean(args.unreadOnly),
         keyword: args.keyword ?? args.searchWord ?? "",
         searchField: args.searchField ?? "subject",
@@ -1139,9 +1426,12 @@ async function dispatchOperation(op, page, args) {
         start: args.start ?? 0,
         limit: args.limit ?? 20,
       });
+      // Sync visible ExtJS grid in Warm Tab so subsequent read_mail_cdr.mjs?row=N / reply / forward
+      // acts on the exact folder/filter/search just listed!
+      await syncExtJsMailListView(page, targetFolder, requestParams, publicResult);
       return {
         folder: targetFolder,
-        ...result,
+        ...publicResult,
       };
     }
 
@@ -1223,9 +1513,12 @@ async function dispatchOperation(op, page, args) {
         );
       }
       if (INVALID_FOLDER_NAME_RE.test(nameFolder)) {
+        const slashNote = nameFolder.includes("/")
+          ? " (하위 메일함 생성 시 folderName에 '/'를 넣지 말고 parentFolder와 folderName을 분리해 지정하세요.)"
+          : "";
         throw new RpaEscalationError(
           "INVALID_FOLDER_NAME",
-          `메일함 이름에 특수문자는 사용할 수 없습니다: '${nameFolder}'`,
+          `메일함 이름에 특수문자는 사용할 수 없습니다: '${nameFolder}'${slashNote}`,
           { details: { folderName: nameFolder } }
         );
       }
@@ -1560,6 +1853,7 @@ async function dispatchOperation(op, page, args) {
 
       const isApproved = args.approved === true || args.approved === "1" || args.approved === 1;
       if (!isApproved) {
+        const hasGroupMemberships = grpUid > 0 || targets.some((t) => Number(t.grpUid) > 0);
         throw new RpaEscalationError(
           "APPROVAL_REQUIRED",
           "주소록 영구 삭제는 Safety Gate 대상입니다. 대상 연락처와 삭제 범위(전체 삭제 vs 그룹에서만 해제 detach_contacts_from_group)를 사용자에게 확인받은 뒤 approved=true로 실행하세요.",
@@ -1567,8 +1861,17 @@ async function dispatchOperation(op, page, args) {
             candidates: targets,
             details: {
               grpUid,
+              hasGroupMemberships,
               deletesDuplicateEmailsAcrossGroups: grpUid === -1,
               targetCount: targets.length,
+              suggestedActions: hasGroupMemberships
+                ? [
+                    "전체 주소록에서 영구 삭제하려면 사용자 승인 후 delete_contacts(..., approved=true) 호출",
+                    "연락처는 전체 주소록에 보존하고 그룹 소속만 해제하려면 detach_contacts_from_group 호출",
+                  ]
+                : [
+                    "전체 주소록에서 영구 삭제하려면 사용자 승인 후 delete_contacts(..., approved=true) 호출",
+                  ],
             },
           }
         );
@@ -1607,20 +1910,39 @@ async function dispatchOperation(op, page, args) {
 
       let cardUids = [];
       if (args.detachAll === true || args.detachAll === "1") {
-        const inGroup = await queryContactsInGroup(page, {
-          grpUid: targetGroup.grpUid,
-          start: 0,
-          limit: 500,
-        });
-        cardUids = inGroup.contacts.map((c) => c.cardUid);
-        if (cardUids.length === 0) {
-          return {
+        // Iteratively detach pages until group is completely empty (handles >500 contacts safely)
+        const detachedAllUids = [];
+        for (let iter = 0; iter < 50; iter++) {
+          const inGroup = await queryContactsInGroup(page, {
             grpUid: targetGroup.grpUid,
-            grpName: targetGroup.grpName,
-            detachedCount: 0,
-            cardUids: [],
-          };
+            start: 0,
+            limit: 200,
+          });
+          const batchUids = inGroup.contacts.map((c) => c.cardUid);
+          if (batchUids.length === 0) break;
+          const res = await kmmboxPostForm(page, "/card/manage/removegrouprel.json", {
+            grpUid: targetGroup.grpUid,
+            cardUids: batchUids,
+          });
+          if (!res?.result) {
+            throw new RpaEscalationError(
+              "DETACH_CONTACT_FAILED",
+              "그룹에서 연락처 해제(전체 주소록 유지)에 실패했습니다.",
+              { details: { response: res, grpUid: targetGroup.grpUid, cardUids: batchUids } }
+            );
+          }
+          detachedAllUids.push(...batchUids);
+          if (batchUids.length >= inGroup.totalCount) break;
         }
+        if (detachedAllUids.length > 0) {
+          await syncExtJsCardUi(page, { reloadGroups: true, reloadCards: true });
+        }
+        return {
+          grpUid: targetGroup.grpUid,
+          grpName: targetGroup.grpName,
+          detachedCount: detachedAllUids.length,
+          cardUids: detachedAllUids,
+        };
       } else {
         const targets = await resolveContactsForAction(page, {
           grpUid: targetGroup.grpUid,
@@ -1748,6 +2070,10 @@ async function dispatchOperation(op, page, args) {
           "GROUP_NOT_EMPTY",
           `주소록 그룹 '${targetGroup.grpName}'에 연락처(${targetGroup.contactCount}명) 또는 하위 그룹이 존재하여 바로 삭제할 수 없습니다.`,
           {
+            grpUid: targetGroup.grpUid,
+            grpName: targetGroup.grpName,
+            contactCount: targetGroup.contactCount,
+            hasSubgroups: targetGroup.hasSubgroups,
             details: {
               grpUid: targetGroup.grpUid,
               grpName: targetGroup.grpName,
@@ -1886,14 +2212,26 @@ async function parseRpaCliInputs(overrides = null) {
 
 export async function runKmmboxRpa(overrides = null) {
   const cfg = await parseRpaCliInputs(overrides);
+  const fgLock = await acquireForegroundLock(cfg.stateFilePath, `kmmbox_rpa:${cfg.op}`);
 
-  const { task, page, reusedWarmTab } = await acquireWarmSession({
-    requestedSpaceId: cfg.spaceIdRaw,
-    stateFilePath: cfg.stateFilePath,
-    spaceName: DEFAULT_AGENT_SPACE_NAME,
-    createIfMissing: true,
-    preferSavedSpace: true,
-  });
+  let task;
+  let page;
+  let reusedWarmTab = false;
+  try {
+    const acquired = await acquireWarmSession({
+      requestedSpaceId: cfg.spaceIdRaw,
+      stateFilePath: cfg.stateFilePath,
+      spaceName: DEFAULT_AGENT_SPACE_NAME,
+      createIfMissing: true,
+      preferSavedSpace: true,
+    });
+    task = acquired.task;
+    page = acquired.page;
+    reusedWarmTab = acquired.reusedWarmTab;
+  } catch (err) {
+    await releaseForegroundLock(fgLock);
+    throw err;
+  }
 
   let shouldKeepWarm = cfg.keepOpen;
   try {
@@ -2016,7 +2354,11 @@ export async function runKmmboxRpa(overrides = null) {
       throw err;
     }
   } finally {
-    await finishWarmSpace(task, page, { keepOpen: shouldKeepWarm });
+    try {
+      await finishWarmSpace(task, page, { keepOpen: shouldKeepWarm });
+    } finally {
+      await releaseForegroundLock(fgLock);
+    }
   }
 }
 

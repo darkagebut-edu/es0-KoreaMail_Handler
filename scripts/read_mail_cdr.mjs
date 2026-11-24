@@ -19,8 +19,11 @@ import {
   DEFAULT_AGENT_SPACE_NAME,
   SERVER_DISCONNECTED_REASON,
   SESSION_RETENTION_NOTICE,
+  acquireForegroundLock,
   acquireWarmSession,
   finishWarmSpace,
+  isAutoLogoutDialogMessage,
+  releaseForegroundLock,
   resolveStateFilePath,
   writeSessionState,
 } from "./session_manager.mjs?lib=1";
@@ -241,52 +244,75 @@ async function executeMain() {
   let task;
   let page;
   let reusedWarmTab = false;
+  const shouldPersistState = !fixtureUrl || hasExplicitStateFile;
+  const fgLock = shouldPersistState
+    ? await acquireForegroundLock(stateFilePath, "read_mail_cdr")
+    : null;
 
   if (isEphemeralFixture && !hasExplicitStateFile) {
-    task = await taskSpace(`korea-mail-cdr-fixture-${Date.now()}`);
-    if (task.spaceId === 0) {
-      throw new Error("Core Guardrail violation: resolved TaskSpace is 0.");
+    try {
+      task = await taskSpace(`korea-mail-cdr-fixture-${Date.now()}`);
+      if (task.spaceId === 0) {
+        throw new Error("Core Guardrail violation: resolved TaskSpace is 0.");
+      }
+      const pages = await task.pages();
+      page = pages[0] ?? task.page("p1");
+    } catch (err) {
+      await releaseForegroundLock(fgLock);
+      throw err;
     }
-    const pages = await task.pages();
-    page = pages[0] ?? task.page("p1");
   } else {
-    const acquired = await acquireWarmSession({
-      requestedSpaceId,
-      stateFilePath,
-      spaceName: DEFAULT_AGENT_SPACE_NAME,
-      createIfMissing: true,
-      preferSavedSpace: !isEphemeralFixture || hasExplicitStateFile,
-    });
-    task = acquired.task;
-    page = acquired.page;
-    reusedWarmTab = acquired.reusedWarmTab;
+    try {
+      const acquired = await acquireWarmSession({
+        requestedSpaceId,
+        stateFilePath,
+        spaceName: DEFAULT_AGENT_SPACE_NAME,
+        createIfMissing: true,
+        preferSavedSpace: !isEphemeralFixture || hasExplicitStateFile,
+      });
+      task = acquired.task;
+      page = acquired.page;
+      reusedWarmTab = acquired.reusedWarmTab;
+    } catch (err) {
+      await releaseForegroundLock(fgLock);
+      throw err;
+    }
   }
 
   let shouldKeepWarm = keepOpen;
-  const shouldPersistState = !fixtureUrl || hasExplicitStateFile;
 
   try {
     if (fixtureUrl) {
+      await dismissDialogIfPresent(page);
       const cur = await page.url();
       if (cur !== fixtureUrl) {
         await page.goto(fixtureUrl, { timeout: 15000 });
         await page.waitForLoadState();
         await page.waitForTimeout(300);
       }
+      await dismissDialogIfPresent(page);
       await dismissLoginIpInfoOverlay(page);
       if (rowIndex !== null) {
         await openRowAndWaitForViewer(page, rowIndex);
       }
     } else {
+      const preAlert = await dismissDialogIfPresent(page);
       const currentUrl = await page.url();
-      if (!currentUrl.startsWith("https://kmmbox.korea.kr/mail/")) {
+      let navAlert = null;
+      if (
+        !isAutoLogoutDialogMessage(preAlert) &&
+        !currentUrl.startsWith("https://kmmbox.korea.kr/mail/")
+      ) {
         await page.goto("https://kmmbox.korea.kr/mail/mainframe", { timeout: 20000 });
         await page.waitForTimeout(1500);
+        navAlert = await dismissDialogIfPresent(page);
       }
-      const alertMsg = await dismissDialogIfPresent(page);
+      const alertMsg = [preAlert, navAlert].filter(Boolean).join(" | ") || null;
+      const hasLogoutAlert =
+        isAutoLogoutDialogMessage(preAlert) || isAutoLogoutDialogMessage(navAlert);
       const postUrl = await page.url();
       const isLoggedIn =
-        !alertMsg &&
+        !hasLogoutAlert &&
         postUrl.startsWith("https://kmmbox.korea.kr/mail/") &&
         !postUrl.includes("login");
       if (!isLoggedIn) {
@@ -1006,7 +1032,11 @@ async function executeMain() {
     }
     throw err;
   } finally {
-    await finishWarmSpace(task, page, { keepOpen: shouldKeepWarm });
+    try {
+      await finishWarmSpace(task, page, { keepOpen: shouldKeepWarm });
+    } finally {
+      await releaseForegroundLock(fgLock);
+    }
   }
 }
 

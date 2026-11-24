@@ -99,7 +99,7 @@ Because `공직자통합메일` has both a **60-minute idle timeout** and an **~
    - Check `manage_task` (`Action: "list"`) first so duplicate schedules are not created; if none is active, create a cron schedule:
      - `CronExpression`: `"*/30 * * * *"`
      - `IsDaemon`: `true` (so the Warm Tab stays alive across turns until server hard-cap or explicit user logout).
-     - `Prompt`: Run `scripts/keepalive.mjs`. If `status === "ALIVE"`, stay quiet/minimal; if `status === "EXPIRED"` (`sessionStatus === "DISCONNECTED_BY_SERVER"`, exit code `2`) or `USER_LOGGED_OUT`, immediately cancel this cron schedule via `manage_task` (`Action: "kill"`) and leave `DISCONNECTED_BY_SERVER` recorded in `session-state.json`.
+     - `Prompt`: Run `scripts/keepalive.mjs`. If `status === "ALIVE"` or `"SKIPPED_BUSY"`, stay quiet/minimal; if `status === "EXPIRED"` (`sessionStatus === "DISCONNECTED_BY_SERVER"`, exit code `2`) or `USER_LOGGED_OUT`, immediately cancel this cron schedule via `manage_task` (`Action: "kill"`) and leave `DISCONNECTED_BY_SERVER` recorded in `session-state.json`.
 
 ### 1C. Explicit Logout (ONLY on Explicit User Instruction)
 

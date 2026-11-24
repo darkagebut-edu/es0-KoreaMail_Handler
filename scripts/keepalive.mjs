@@ -19,11 +19,14 @@ import {
   SERVER_DISCONNECTED_REASON,
   SESSION_RETENTION_NOTICE,
   acquireWarmSession,
+  discoverAgentSessionSpace,
   dismissDialogs,
   dismissLoginIpInfoOverlay,
   extendKmmboxSessionInPage,
   finishWarmSpace,
+  isAutoLogoutDialogMessage,
   isValidKmmboxAuthenticatedUrl,
+  readActiveForegroundLock,
   readSessionState,
   resetFinishGuardForTests,
   resolveStateFilePath,
@@ -73,6 +76,78 @@ export async function runKeepAlive(overrides = null) {
     return out;
   }
 
+  // Concurrency guard 1: yield immediately if a foreground script holds an active PID lock
+  if (!cfg.force) {
+    const activeLock = await readActiveForegroundLock(cfg.stateFilePath);
+    if (activeLock.active) {
+      const out = {
+        status: "SKIPPED_BUSY",
+        sessionStatus: priorState.status === "UNKNOWN" ? "ACTIVE" : priorState.status,
+        extended: false,
+        action: "deferred_foreground_lock",
+        lockHolderPid: activeLock.pid,
+        lockHolderScript: activeLock.script,
+        stopCronRecommended: false,
+        timestamp: nowIso,
+      };
+      console.log(JSON.stringify(out));
+      return out;
+    }
+  }
+
+  // Concurrency guard 2: inspect TaskSpace ownership BEFORE claiming/attaching so we never
+  // crash an in-flight foreground round (`ownership === "agent"`) or hijack user login/handOff!
+  if (!cfg.force && typeof globalThis.listTaskSpaces === "function") {
+    const { matchedEntry } = await discoverAgentSessionSpace({
+      requestedSpaceId: cfg.spaceIdRaw,
+      stateFilePath: cfg.stateFilePath,
+      preferSavedSpace: true,
+    });
+    if (
+      matchedEntry &&
+      (matchedEntry.ownership === "agent" ||
+        matchedEntry.ownership === "agentDelegatedToUser")
+    ) {
+      const out = {
+        status: "SKIPPED_BUSY",
+        sessionStatus: priorState.status === "UNKNOWN" ? "ACTIVE" : priorState.status,
+        extended: false,
+        action: "deferred_space_busy",
+        taskSpaceId: matchedEntry.id,
+        ownership: matchedEntry.ownership,
+        stopCronRecommended: false,
+        timestamp: nowIso,
+      };
+      console.log(JSON.stringify(out));
+      return out;
+    }
+    if (
+      !matchedEntry &&
+      !cfg.fixtureUrl &&
+      !cfg.spaceIdRaw &&
+      priorState.status === "DISCONNECTED_BY_SERVER"
+    ) {
+      const out = {
+        status: "EXPIRED",
+        sessionStatus: "DISCONNECTED_BY_SERVER",
+        extended: false,
+        action: "none",
+        keptWarmTab: false,
+        reason: priorState.reason || SERVER_DISCONNECTED_REASON,
+        stopCronRecommended: true,
+        url: priorState.currentUrl,
+        alertMsg: null,
+        sessionTime: null,
+        timestamp: nowIso,
+      };
+      console.log(JSON.stringify(out));
+      if (!cfg.noExitCode && globalThis.process) {
+        globalThis.process.exitCode = 2;
+      }
+      return out;
+    }
+  }
+
   const { task, page, reusedWarmTab } = await acquireWarmSession({
     requestedSpaceId: cfg.spaceIdRaw,
     stateFilePath: cfg.stateFilePath,
@@ -86,6 +161,8 @@ export async function runKeepAlive(overrides = null) {
     const dialogMsgs = [];
 
     if (cfg.fixtureUrl) {
+      const preFixtureDialogs = await dismissDialogs(page);
+      dialogMsgs.push(...preFixtureDialogs.map((x) => x.message));
       const cur = await page.url();
       if (cur !== cfg.fixtureUrl) {
         await page.goto(cfg.fixtureUrl, { timeout: 15000 });
@@ -97,9 +174,10 @@ export async function runKeepAlive(overrides = null) {
     } else {
       const preDialogs = await dismissDialogs(page);
       dialogMsgs.push(...preDialogs.map((x) => x.message));
+      const hadPreLogoutAlert = preDialogs.some((x) => isAutoLogoutDialogMessage(x.message));
 
       const currentUrl = await page.url();
-      if (dialogMsgs.length === 0 && !isValidKmmboxAuthenticatedUrl(currentUrl)) {
+      if (!hadPreLogoutAlert && !isValidKmmboxAuthenticatedUrl(currentUrl)) {
         await page.goto("https://kmmbox.korea.kr/mail/mainframe", { timeout: 20000 });
         await page.waitForTimeout(1500);
         const navDialogs = await dismissDialogs(page);
@@ -109,10 +187,11 @@ export async function runKeepAlive(overrides = null) {
 
     const activeUrl = await page.url();
     const alertMsg = dialogMsgs.length > 0 ? dialogMsgs.join(" | ") : null;
+    const hasAutoLogoutAlert = dialogMsgs.some((m) => isAutoLogoutDialogMessage(m));
 
     const onValidPage = cfg.fixtureUrl
-      ? !alertMsg && !activeUrl.includes("#expired")
-      : !alertMsg && isValidKmmboxAuthenticatedUrl(activeUrl);
+      ? !hasAutoLogoutAlert && !activeUrl.includes("#expired")
+      : !hasAutoLogoutAlert && isValidKmmboxAuthenticatedUrl(activeUrl);
 
     if (!onValidPage) {
       shouldKeepWarm = false;
@@ -155,11 +234,12 @@ export async function runKeepAlive(overrides = null) {
     const meta = await extendKmmboxSessionInPage(page);
     const postDialogs = await dismissDialogs(page);
     const postAlert = postDialogs.length > 0 ? postDialogs.map((x) => x.message).join(" | ") : null;
+    const hasPostLogoutAlert = postDialogs.some((x) => isAutoLogoutDialogMessage(x.message));
     const finalUrl = await page.url();
 
     const isAlive = cfg.fixtureUrl
-      ? Boolean(meta.extended) && !postAlert
-      : Boolean(meta.extended) && !postAlert && isValidKmmboxAuthenticatedUrl(finalUrl);
+      ? Boolean(meta.extended) && !hasPostLogoutAlert && !finalUrl.includes("#expired")
+      : Boolean(meta.extended) && !hasPostLogoutAlert && isValidKmmboxAuthenticatedUrl(finalUrl);
 
     if (!isAlive) {
       shouldKeepWarm = false;

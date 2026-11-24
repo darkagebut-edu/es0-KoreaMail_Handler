@@ -29,8 +29,11 @@ import {
   DEFAULT_AGENT_SPACE_NAME,
   SERVER_DISCONNECTED_REASON,
   SESSION_RETENTION_NOTICE,
+  acquireForegroundLock,
   acquireWarmSession,
   finishWarmSpace,
+  isAutoLogoutDialogMessage,
+  releaseForegroundLock,
   resolveStateFilePath,
   writeSessionState,
 } from "./session_manager.mjs?lib=1";
@@ -73,7 +76,7 @@ function parseInputs() {
   const keepOpenParam = urlParams.get("keepOpen") ?? getArg("--keep-open");
   const hasExplicitSpaceId =
     spaceIdRaw !== null && spaceIdRaw !== undefined && String(spaceIdRaw).trim() !== "";
-  const isEphemeralFixture = Boolean((fixtureUrl || dryRun) && !hasExplicitSpaceId && !stateFileRaw);
+  const isEphemeralFixture = Boolean(fixtureUrl && !hasExplicitSpaceId && !stateFileRaw);
   const keepOpen = isEphemeralFixture
     ? keepOpenParam === "1" || hasFlag("--keep-open")
     : keepOpenParam === null
@@ -598,51 +601,69 @@ async function executeMain() {
   let task;
   let page;
   let reusedWarmTab = false;
+  const shouldPersistState = !fixtureUrl || hasExplicitStateFile;
+  const fgLock = shouldPersistState
+    ? await acquireForegroundLock(stateFilePath, `send_approved_spec:${spec.action}`)
+    : null;
 
   if (isEphemeralFixture) {
-    const ephName = fixtureUrl
-      ? `korea-mail-send-fixture-${Date.now()}`
-      : `korea-mail-send-dryrun-${Date.now()}`;
-    task = await taskSpace(ephName);
-    if (task.spaceId === 0) {
-      throw new Error("Core Guardrail violation: resolved TaskSpace is 0.");
+    try {
+      const ephName = `korea-mail-send-fixture-${Date.now()}`;
+      task = await taskSpace(ephName);
+      if (task.spaceId === 0) {
+        throw new Error("Core Guardrail violation: resolved TaskSpace is 0.");
+      }
+      const pages = await task.pages();
+      page = pages[0] ?? task.page("p1");
+    } catch (err) {
+      await releaseForegroundLock(fgLock);
+      throw err;
     }
-    const pages = await task.pages();
-    page = pages[0] ?? task.page("p1");
   } else {
-    const acquired = await acquireWarmSession({
-      requestedSpaceId,
-      stateFilePath,
-      spaceName: DEFAULT_AGENT_SPACE_NAME,
-      createIfMissing: true,
-      preferSavedSpace: true,
-    });
-    task = acquired.task;
-    page = acquired.page;
-    reusedWarmTab = acquired.reusedWarmTab;
+    try {
+      const acquired = await acquireWarmSession({
+        requestedSpaceId,
+        stateFilePath,
+        spaceName: DEFAULT_AGENT_SPACE_NAME,
+        createIfMissing: true,
+        preferSavedSpace: true,
+      });
+      task = acquired.task;
+      page = acquired.page;
+      reusedWarmTab = acquired.reusedWarmTab;
+    } catch (err) {
+      await releaseForegroundLock(fgLock);
+      throw err;
+    }
   }
 
   let shouldKeepWarm = keepOpen;
-  const shouldPersistState = !fixtureUrl || hasExplicitStateFile;
 
   try {
     if (fixtureUrl) {
+      await dismissDialogs(page);
       const curUrl = await page.url();
       if (curUrl !== fixtureUrl) {
         await page.goto(fixtureUrl, { timeout: 15000 });
         await page.waitForLoadState();
         await page.waitForTimeout(300);
       }
+      await dismissDialogs(page);
     } else {
+      const preDialogs = await dismissDialogs(page);
+      const hadPreLogout = preDialogs.some((d) => isAutoLogoutDialogMessage(d.message));
       const curUrl = await page.url();
-      if (!curUrl.startsWith("https://kmmbox.korea.kr/mail/")) {
+      const initDialogs = [...preDialogs];
+      if (!hadPreLogout && !curUrl.startsWith("https://kmmbox.korea.kr/mail/")) {
         await page.goto("https://kmmbox.korea.kr/mail/mainframe", { timeout: 20000 });
         await page.waitForTimeout(1500);
+        const navDialogs = await dismissDialogs(page);
+        initDialogs.push(...navDialogs);
       }
-      const initDialogs = await dismissDialogs(page);
+      const hasLogoutDialog = initDialogs.some((d) => isAutoLogoutDialogMessage(d.message));
       const activeUrl = await page.url();
       const isLoggedIn =
-        initDialogs.length === 0 &&
+        !hasLogoutDialog &&
         activeUrl.startsWith("https://kmmbox.korea.kr/mail/") &&
         !activeUrl.includes("login");
 
@@ -1086,7 +1107,11 @@ async function executeMain() {
       })
     );
   } finally {
-    await finishWarmSpace(task, page, { keepOpen: shouldKeepWarm });
+    try {
+      await finishWarmSpace(task, page, { keepOpen: shouldKeepWarm });
+    } finally {
+      await releaseForegroundLock(fgLock);
+    }
   }
 }
 

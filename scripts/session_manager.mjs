@@ -50,6 +50,80 @@ export function resolveStateFilePath(customPath) {
   return path.normalize(trimmed);
 }
 
+export function resolveLockFilePath(customStatePath) {
+  return `${resolveStateFilePath(customStatePath)}.lock`;
+}
+
+export function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+export async function readActiveForegroundLock(customStatePath, maxAgeMs = 120_000) {
+  const lockPath = resolveLockFilePath(customStatePath);
+  try {
+    const raw = await fs.readFile(lockPath, "utf8");
+    const parsed = JSON.parse(raw);
+    const pid = Number.parseInt(String(parsed?.pid ?? ""), 10);
+    const startedAt = Number(parsed?.startedAt ?? 0);
+    const ageMs = Date.now() - startedAt;
+    if (
+      Number.isInteger(pid) &&
+      pid > 0 &&
+      pid !== process.pid &&
+      startedAt > 0 &&
+      ageMs >= -5_000 &&
+      ageMs < maxAgeMs &&
+      isPidAlive(pid)
+    ) {
+      return {
+        active: true,
+        pid,
+        script: typeof parsed?.script === "string" ? parsed.script : "foreground",
+        startedAt,
+        lockPath,
+      };
+    }
+  } catch {
+    // Missing or stale lock file
+  }
+  return { active: false, pid: null, script: null, startedAt: null, lockPath };
+}
+
+export async function acquireForegroundLock(customStatePath, scriptName = "foreground") {
+  const lockPath = resolveLockFilePath(customStatePath);
+  const payload = {
+    pid: process.pid,
+    script: String(scriptName || "foreground"),
+    startedAt: Date.now(),
+  };
+  try {
+    await fs.mkdir(path.dirname(lockPath), { recursive: true });
+    await fs.writeFile(lockPath, JSON.stringify(payload) + "\n", "utf8");
+  } catch {
+    // Best-effort lock write
+  }
+  return { lockPath, pid: payload.pid };
+}
+
+export async function releaseForegroundLock(lockHandle) {
+  if (!lockHandle?.lockPath) return;
+  try {
+    const raw = await fs.readFile(lockHandle.lockPath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed?.pid === lockHandle.pid) {
+      await fs.unlink(lockHandle.lockPath);
+    }
+  } catch {
+    // Already removed or overwritten by newer process
+  }
+}
+
 export async function readSessionState(customPath) {
   const filePath = resolveStateFilePath(customPath);
   try {
@@ -236,19 +310,11 @@ async function resolveOrAdoptPrimaryPage(task) {
   return task.page("p1");
 }
 
-export async function acquireWarmSession({
+export async function discoverAgentSessionSpace({
   requestedSpaceId = null,
   stateFilePath = DEFAULT_STATE_FILE,
-  spaceName = DEFAULT_AGENT_SPACE_NAME,
-  createIfMissing = true,
   preferSavedSpace = true,
 } = {}) {
-  if (typeof globalThis.taskSpace !== "function") {
-    throw new Error(
-      "BROWSER_RUNTIME_REQUIRED: Run inside `ego-browser nodejs`."
-    );
-  }
-
   const explicitId = validateRequestedSpaceId(requestedSpaceId);
   const spaces =
     typeof globalThis.listTaskSpaces === "function" ? await globalThis.listTaskSpaces() : [];
@@ -284,6 +350,28 @@ export async function acquireWarmSession({
       }
     }
   }
+
+  return { spaces, matchedEntry, explicitId };
+}
+
+export async function acquireWarmSession({
+  requestedSpaceId = null,
+  stateFilePath = DEFAULT_STATE_FILE,
+  spaceName = DEFAULT_AGENT_SPACE_NAME,
+  createIfMissing = true,
+  preferSavedSpace = true,
+} = {}) {
+  if (typeof globalThis.taskSpace !== "function") {
+    throw new Error(
+      "BROWSER_RUNTIME_REQUIRED: Run inside `ego-browser nodejs`."
+    );
+  }
+
+  const { spaces, matchedEntry } = await discoverAgentSessionSpace({
+    requestedSpaceId,
+    stateFilePath,
+    preferSavedSpace,
+  });
 
   let task;
   let reusedWarmTab = false;
@@ -469,7 +557,7 @@ export async function extendKmmboxSessionInPage(page) {
   });
 }
 
-function isAutoLogoutDialogMessage(msg) {
+export function isAutoLogoutDialogMessage(msg) {
   const s = String(msg || "");
   return /(자동\s*로그아웃|재로그인|세션.*만료|로그인.*필요)/.test(s);
 }
@@ -654,25 +742,31 @@ export async function runSessionManagerCli(overrides = null) {
     let closedSpaceId = null;
     let finalLogoutUrl = null;
     if (!cfg.skipBrowser) {
-      const { task, page } = await acquireWarmSession({
-        requestedSpaceId: cfg.spaceIdRaw,
-        stateFilePath: cfg.stateFilePath,
-        spaceName: "korea-mail-logout",
-        createIfMissing: true,
-        preferSavedSpace: true,
-      });
+      const fgLock = await acquireForegroundLock(cfg.stateFilePath, "session_manager:logout");
       try {
-        const targetLogout = cfg.logoutUrl || cfg.fixtureUrl || "https://kmmbox.korea.kr/logout";
-        if (cfg.logoutUrl && !cfg.logoutUrl.startsWith("file:///") && !cfg.logoutUrl.startsWith("https://kmmbox.korea.kr/")) {
-          throw new Error("LOGOUT_URL_ERROR: Invalid logoutUrl.");
+        const { task, page } = await acquireWarmSession({
+          requestedSpaceId: cfg.spaceIdRaw,
+          stateFilePath: cfg.stateFilePath,
+          spaceName: "korea-mail-logout",
+          createIfMissing: true,
+          preferSavedSpace: true,
+        });
+        try {
+          const targetLogout = cfg.logoutUrl || cfg.fixtureUrl || "https://kmmbox.korea.kr/logout";
+          if (cfg.logoutUrl && !cfg.logoutUrl.startsWith("file:///") && !cfg.logoutUrl.startsWith("https://kmmbox.korea.kr/")) {
+            throw new Error("LOGOUT_URL_ERROR: Invalid logoutUrl.");
+          }
+          await dismissDialogs(page);
+          await page.goto(targetLogout, { timeout: 15000 });
+          await page.waitForTimeout(500);
+          await dismissDialogs(page);
+          finalLogoutUrl = await page.url();
+          closedSpaceId = task.spaceId;
+        } finally {
+          await finishWarmSpace(task, page, { keepOpen: false });
         }
-        await page.goto(targetLogout, { timeout: 15000 });
-        await page.waitForTimeout(500);
-        await dismissDialogs(page);
-        finalLogoutUrl = await page.url();
-        closedSpaceId = task.spaceId;
       } finally {
-        await finishWarmSpace(task, page, { keepOpen: false });
+        await releaseForegroundLock(fgLock);
       }
     }
 
@@ -702,96 +796,101 @@ export async function runSessionManagerCli(overrides = null) {
   }
 
   if (cfg.op === "verify" || cfg.op === "status" || cfg.op === "extend" || cfg.op === "record_login") {
-    const { task, page, reusedWarmTab } = await acquireWarmSession({
-      requestedSpaceId: cfg.spaceIdRaw,
-      stateFilePath: cfg.stateFilePath,
-      spaceName: DEFAULT_AGENT_SPACE_NAME,
-      createIfMissing: cfg.createIfMissing,
-      preferSavedSpace: true,
-    });
-
-    if (!task || !page) {
-      const saved = await readSessionState(cfg.stateFilePath);
-      const out = {
-        ok: false,
-        status: "NO_WARM_SESSION",
-        op: cfg.op,
-        sessionStatus: saved.status,
-        state: saved,
-      };
-      console.log(JSON.stringify(out));
-      return out;
-    }
-
-    let shouldKeepWarm = false;
+    const fgLock = await acquireForegroundLock(cfg.stateFilePath, `session_manager:${cfg.op}`);
     try {
-      const check = await ensureActiveKmmboxPage(page, {
-        fixtureUrl: cfg.fixtureUrl,
-        extend: cfg.extend || cfg.op === "record_login",
+      const { task, page, reusedWarmTab } = await acquireWarmSession({
+        requestedSpaceId: cfg.spaceIdRaw,
+        stateFilePath: cfg.stateFilePath,
+        spaceName: DEFAULT_AGENT_SPACE_NAME,
+        createIfMissing: cfg.createIfMissing,
+        preferSavedSpace: true,
       });
-      const nowIso = new Date().toISOString();
 
-      if (!check.isLoggedIn) {
-        shouldKeepWarm = false;
-        const expiredState = await writeSessionState(
-          {
-            status: "DISCONNECTED_BY_SERVER",
-            spaceId: null,
-            pageLabel: null,
-            currentUrl: check.url,
-            lastVerifiedAt: nowIso,
-            reason: SERVER_DISCONNECTED_REASON,
-          },
-          cfg.stateFilePath
-        );
+      if (!task || !page) {
+        const saved = await readSessionState(cfg.stateFilePath);
         const out = {
           ok: false,
-          status: "SESSION_EXPIRED",
-          error_code: "SESSION_EXPIRED",
+          status: "NO_WARM_SESSION",
           op: cfg.op,
-          sessionStatus: "DISCONNECTED_BY_SERVER",
-          reason: SERVER_DISCONNECTED_REASON,
-          url: check.url,
-          dialogMsgs: check.dialogMsgs,
-          keptWarmTab: false,
-          state: expiredState,
+          sessionStatus: saved.status,
+          state: saved,
         };
         console.log(JSON.stringify(out));
         return out;
       }
 
-      shouldKeepWarm = cfg.keepOpen;
-      const activeState = await writeSessionState(
-        {
-          status: "ACTIVE",
-          spaceId: shouldKeepWarm ? task.spaceId : null,
-          pageLabel: shouldKeepWarm ? page.label || "p1" : null,
-          currentUrl: check.url,
-          lastVerifiedAt: nowIso,
-          ...(check.extendMeta?.extended ? { lastExtendedAt: nowIso } : {}),
-          reason: null,
-        },
-        cfg.stateFilePath
-      );
+      let shouldKeepWarm = false;
+      try {
+        const check = await ensureActiveKmmboxPage(page, {
+          fixtureUrl: cfg.fixtureUrl,
+          extend: cfg.extend || cfg.op === "record_login",
+        });
+        const nowIso = new Date().toISOString();
 
-      const out = {
-        ok: true,
-        status: "ACTIVE",
-        op: cfg.op,
-        taskSpaceId: task.spaceId,
-        pageLabel: page.label || "p1",
-        reusedWarmTab,
-        keptWarmTab: shouldKeepWarm,
-        extended: Boolean(check.extendMeta?.extended),
-        url: check.url,
-        dialogMsgs: check.dialogMsgs,
-        sessionRetentionNotice: shouldKeepWarm ? SESSION_RETENTION_NOTICE : null,
-        state: activeState,
-      };
-      console.log(JSON.stringify(out));
-      return out;
+        if (!check.isLoggedIn) {
+          shouldKeepWarm = false;
+          const expiredState = await writeSessionState(
+            {
+              status: "DISCONNECTED_BY_SERVER",
+              spaceId: null,
+              pageLabel: null,
+              currentUrl: check.url,
+              lastVerifiedAt: nowIso,
+              reason: SERVER_DISCONNECTED_REASON,
+            },
+            cfg.stateFilePath
+          );
+          const out = {
+            ok: false,
+            status: "SESSION_EXPIRED",
+            error_code: "SESSION_EXPIRED",
+            op: cfg.op,
+            sessionStatus: "DISCONNECTED_BY_SERVER",
+            reason: SERVER_DISCONNECTED_REASON,
+            url: check.url,
+            dialogMsgs: check.dialogMsgs,
+            keptWarmTab: false,
+            state: expiredState,
+          };
+          console.log(JSON.stringify(out));
+          return out;
+        }
+
+        shouldKeepWarm = cfg.keepOpen;
+        const activeState = await writeSessionState(
+          {
+            status: "ACTIVE",
+            spaceId: shouldKeepWarm ? task.spaceId : null,
+            pageLabel: shouldKeepWarm ? page.label || "p1" : null,
+            currentUrl: check.url,
+            lastVerifiedAt: nowIso,
+            ...(check.extendMeta?.extended ? { lastExtendedAt: nowIso } : {}),
+            reason: null,
+          },
+          cfg.stateFilePath
+        );
+
+        const out = {
+          ok: true,
+          status: "ACTIVE",
+          op: cfg.op,
+          taskSpaceId: task.spaceId,
+          pageLabel: page.label || "p1",
+          reusedWarmTab,
+          keptWarmTab: shouldKeepWarm,
+          extended: Boolean(check.extendMeta?.extended),
+          url: check.url,
+          dialogMsgs: check.dialogMsgs,
+          sessionRetentionNotice: shouldKeepWarm ? SESSION_RETENTION_NOTICE : null,
+          state: activeState,
+        };
+        console.log(JSON.stringify(out));
+        return out;
+      } finally {
+        await finishWarmSpace(task, page, { keepOpen: shouldKeepWarm });
+      }
     } finally {
-      await finishWarmSpace(task, page, { keepOpen: shouldKeepWarm });
+      await releaseForegroundLock(fgLock);
     }
   }
 

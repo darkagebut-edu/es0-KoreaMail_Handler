@@ -11,6 +11,7 @@ __pycache__/
 scratch/
 session-state.json
 session-state*.json
+*.lock
 *.tmp
 *.bak
 *.log
