@@ -103,18 +103,64 @@ function isTransientNavigationRaceError(err) {
   );
 }
 
-function isAuthenticatedTargetUrl(urlStr, fixtureSuccessUrl = "") {
+function isAuthenticatedMainframeUrl(urlStr, fixtureSuccessUrl = "") {
   const u = String(urlStr || "");
-  if (isValidKmmboxAuthenticatedUrl(u) && u.includes("/mail/")) {
-    return true;
-  }
-  if (isValidKmmboxAuthenticatedUrl(u)) {
+  if (
+    isValidKmmboxAuthenticatedUrl(u) &&
+    /^https:\/\/kmmbox\.korea\.kr\/(?:mail|card)(?:\/|$|\?|#)/.test(u)
+  ) {
     return true;
   }
   if (fixtureSuccessUrl && u.startsWith(fixtureSuccessUrl) && !u.includes("#expired")) {
     return true;
   }
   return false;
+}
+
+function isIntermediateKmmboxRedirectUrl(urlStr) {
+  const u = String(urlStr || "");
+  return (
+    isValidKmmboxAuthenticatedUrl(u) &&
+    !isAuthenticatedMainframeUrl(u) &&
+    !u.includes("/setting/")
+  );
+}
+
+function isSecurityInstallAlertMessage(msg) {
+  return /(?:개인\s*PC\s*백신|백신\s*프로그램|보안\s*프로그램.*설치|설치페이지로\s*이동|installSecurity)/i.test(
+    String(msg || "")
+  );
+}
+
+function isSafeRedirectResumeUrl(urlStr, fixtureSuccessUrl = "", fixtureUrl = "") {
+  const u = String(urlStr || "").trim();
+  if (!u) return false;
+  if (u.startsWith("https://kmmbox.korea.kr/") || u.startsWith("https://mail.korea.kr/")) {
+    return true;
+  }
+  if (fixtureSuccessUrl && u.startsWith(fixtureSuccessUrl)) {
+    return true;
+  }
+  if (
+    (fixtureUrl || fixtureSuccessUrl) &&
+    (u.startsWith("file:///") ||
+      u.startsWith("http://127.0.0.1:") ||
+      u.startsWith("http://localhost:"))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function scoreQrCandidateUrl(urlStr) {
+  const u = String(urlStr || "");
+  if (!u) return 0;
+  if (/^https:\/\/kmmbox\.korea\.kr\/(?:mail|card)(?:\/|$|\?|#)/.test(u)) return 5;
+  if (u.startsWith("https://kmmbox.korea.kr/") && !u.includes("/setting/")) return 4;
+  if (u.startsWith("https://mail.korea.kr/")) return 3;
+  if (u.includes("korea.kr")) return 2;
+  if (u !== "about:blank") return 1;
+  return 0;
 }
 
 export async function installQrAlertInterceptor(page) {
@@ -189,61 +235,142 @@ async function recoverHungPageWithNewPage(task, hungPage = null, fallbackTargetI
   return freshPage;
 }
 
-async function resolveResponsivePage(task, { allowAdoptUserPage = false } = {}) {
-  let candidatePage = null;
-  let candidateTargetId = null;
+async function resolveResponsivePage(
+  task,
+  { allowAdoptUserPage = false, preferredLabel = "" } = {}
+) {
+  const targetByLabel = new Map();
+  const urlByLabel = new Map();
+  let defaultTargetId = null;
+  let tabs = [];
 
   if (typeof task.tabs === "function") {
     try {
-      const tabs = await task.tabs();
-      if (Array.isArray(tabs) && tabs.length > 0) {
-        const pref =
-          tabs.find((t) => typeof t.url === "string" && t.url.includes("korea.kr")) ||
-          tabs.find((t) => t.active) ||
-          tabs[0];
+      const rawTabs = await task.tabs();
+      if (Array.isArray(rawTabs)) {
+        tabs = rawTabs;
+        for (const t of tabs) {
+          if (t?.label) {
+            if (t.targetId) targetByLabel.set(t.label, t.targetId);
+            if (typeof t.url === "string") urlByLabel.set(t.label, t.url);
+          }
+        }
+        const sortedTabs = tabs
+          .slice()
+          .sort((a, b) => scoreQrCandidateUrl(b?.url) - scoreQrCandidateUrl(a?.url));
+        const pref = sortedTabs[0] || tabs.find((t) => t?.active) || tabs[0];
         if (pref?.targetId) {
-          candidateTargetId = pref.targetId;
+          defaultTargetId = pref.targetId;
         }
       }
     } catch {}
   }
 
+  const candidates = [];
+  const seenPages = new Set();
+  const pushCandidate = (pg, fallbackTid = null) => {
+    if (!pg || seenPages.has(pg)) return;
+    if (pg.label && Array.from(seenPages).some((x) => x.label && x.label === pg.label)) {
+      return;
+    }
+    seenPages.add(pg);
+    candidates.push({
+      page: pg,
+      targetId: fallbackTid || pg.targetId || (pg.label ? targetByLabel.get(pg.label) : null) || null,
+    });
+  };
+
   try {
     if (allowAdoptUserPage && typeof task.userPage === "function") {
       const up = await task.userPage();
       if (up) {
-        candidatePage =
+        const adopted =
           up.label || typeof task.adopt !== "function" ? up : await task.adopt(up);
+        pushCandidate(adopted);
       }
     }
-    if (!candidatePage) {
-      candidatePage = await resolveOrAdoptPrimaryPage(task);
+
+    if (typeof task.pages === "function") {
+      const managed = await task.pages();
+      if (Array.isArray(managed) && managed.length > 0) {
+        if (preferredLabel) {
+          const exact = managed.find((p) => p?.label === preferredLabel);
+          if (exact) pushCandidate(exact);
+        }
+        const orderedManaged = managed.slice().sort((a, b) => {
+          const sa = scoreQrCandidateUrl(a?.label ? urlByLabel.get(a.label) : "");
+          const sb = scoreQrCandidateUrl(b?.label ? urlByLabel.get(b.label) : "");
+          return sb - sa;
+        });
+        for (const p of orderedManaged) {
+          pushCandidate(p);
+        }
+      }
+    }
+
+    if (candidates.length === 0 && tabs.length > 0) {
+      const orderedTabs = tabs.slice().sort((a, b) => {
+        if (preferredLabel) {
+          const aMatch = a?.label === preferredLabel ? 1 : 0;
+          const bMatch = b?.label === preferredLabel ? 1 : 0;
+          if (bMatch !== aMatch) return bMatch - aMatch;
+        }
+        const diff = scoreQrCandidateUrl(b?.url) - scoreQrCandidateUrl(a?.url);
+        if (diff !== 0) return diff;
+        return (b?.active ? 1 : 0) - (a?.active ? 1 : 0);
+      });
+      for (const t of orderedTabs) {
+        if (t?.label) {
+          pushCandidate(task.page(t.label), t.targetId);
+        } else if (t?.page && typeof task.adopt === "function") {
+          const adopted = await task.adopt(t.page);
+          pushCandidate(adopted, t.targetId);
+        }
+      }
+    }
+
+    if (candidates.length === 0) {
+      const primary = await resolveOrAdoptPrimaryPage(task);
+      pushCandidate(primary, defaultTargetId);
     }
   } catch (err) {
     if (isUserTakeoverError(err)) throw err;
     if (isPageUnresponsiveError(err)) {
-      const freshPage = await recoverHungPageWithNewPage(task, null, candidateTargetId);
+      const freshPage = await recoverHungPageWithNewPage(task, null, defaultTargetId);
       return { page: freshPage, recoveredHungPage: true };
     }
     throw err;
   }
 
-  try {
-    await dismissDialogs(candidatePage);
-    await candidatePage.evaluate(() => document.readyState);
-    return { page: candidatePage, recoveredHungPage: false };
-  } catch (err) {
-    if (isUserTakeoverError(err)) throw err;
-    if (isPageUnresponsiveError(err)) {
-      const freshPage = await recoverHungPageWithNewPage(
-        task,
-        candidatePage,
-        candidateTargetId
-      );
-      return { page: freshPage, recoveredHungPage: true };
+  const hungCandidates = [];
+  for (const cand of candidates) {
+    try {
+      await dismissDialogs(cand.page);
+      await cand.page.evaluate(() => document.readyState);
+      for (const hung of hungCandidates) {
+        await closeHungPageBestEffort(task, hung.page, hung.targetId);
+      }
+      return { page: cand.page, recoveredHungPage: hungCandidates.length > 0 };
+    } catch (err) {
+      if (isUserTakeoverError(err)) throw err;
+      if (isPageUnresponsiveError(err)) {
+        hungCandidates.push(cand);
+        continue;
+      }
+      throw err;
     }
-    throw err;
   }
+
+  const firstHung = hungCandidates[0] || null;
+  const freshPage = await recoverHungPageWithNewPage(
+    task,
+    firstHung?.page || null,
+    firstHung?.targetId || defaultTargetId
+  );
+  for (let i = 1; i < hungCandidates.length; i++) {
+    await closeHungPageBestEffort(task, hungCandidates[i].page, hungCandidates[i].targetId);
+  }
+  return { page: freshPage, recoveredHungPage: true };
 }
 
 function buildUserTakeoverPayload(op, spaceId, extra = {}) {
@@ -417,13 +544,14 @@ async function openOrRefreshQrModal({ cfg, isRefresh }) {
     const { task, reclaimedFromUser } = acquired;
     let { page, recoveredHungPage } = await resolveResponsivePage(task, {
       allowAdoptUserPage: reclaimedFromUser,
+      preferredLabel: cfg.pageLabel,
     });
 
     const dialogMsgs = [];
     const initialUrl = await safePageUrl(page, dialogMsgs);
 
     // Protect already-authenticated Warm Tab unless ?force=1 is explicitly set
-    if (!cfg.force && isAuthenticatedTargetUrl(initialUrl, cfg.fixtureSuccessUrl)) {
+    if (!cfg.force && isAuthenticatedMainframeUrl(initialUrl, cfg.fixtureSuccessUrl)) {
       const hasLogoutAlert = dialogMsgs.some((m) => isAutoLogoutDialogMessage(m));
       if (!hasLogoutAlert) {
         const alreadyOut = await finalizeAuthenticatedKmmboxSession({
@@ -537,13 +665,43 @@ async function openOrRefreshQrModal({ cfg, isRefresh }) {
 
     // Bug 1 Fix: Click `li.no3 a` uniquely (NEVER `text=모바일 공무원증`)
     await page.click(QR_MENU_BUTTON_SELECTOR, { label: "open mobile ID QR modal" });
-    await page.waitForTimeout(400);
 
-    const postClickDialogs = await dismissDialogs(page);
-    dialogMsgs.push(...postClickDialogs.map((d) => d.message));
-    const postClickUrl = await safePageUrl(page, dialogMsgs);
+    // Wait for either fresh QR image, security redirect (/installSecurity.jsp), or an error alert
+    if (typeof page.waitForFunction === "function") {
+      await page
+        .waitForFunction(
+          () => {
+            if (String(window.location?.href || "").includes("installSecurity")) {
+              return true;
+            }
+            if (Array.isArray(window.__qrAlerts) && window.__qrAlerts.length > 0) {
+              return true;
+            }
+            const img = document.querySelector("#authQrImg");
+            const src = img?.getAttribute("src") || "";
+            if (!src || src.includes("/pages/main/qr.png")) {
+              return false;
+            }
+            const popup = document.getElementById("layer-popup-qr");
+            if (popup && popup.classList && typeof popup.classList.contains === "function") {
+              return popup.classList.contains("active");
+            }
+            return true;
+          },
+          undefined,
+          { timeout: 10_000 }
+        )
+        .catch(() => {});
+    } else {
+      await page.waitForTimeout(400);
+    }
 
-    if (postClickUrl.includes("installSecurity")) {
+    const emitSecurityHandoff = async (urlHint = "") => {
+      let finalSecUrl = urlHint || (await safePageUrl(page, dialogMsgs).catch(() => ""));
+      if (!finalSecUrl.includes("installSecurity")) {
+        await page.waitForTimeout(500).catch(() => {});
+        finalSecUrl = await safePageUrl(page, dialogMsgs).catch(() => finalSecUrl);
+      }
       const qrAlerts = await page
         .evaluate(() => (Array.isArray(window.__qrAlerts) ? window.__qrAlerts.slice() : []))
         .catch(() => []);
@@ -555,7 +713,7 @@ async function openOrRefreshQrModal({ cfg, isRefresh }) {
         op: cfg.op,
         taskSpaceId: task.spaceId,
         pageLabel: page.label || "p1",
-        url: postClickUrl,
+        url: finalSecUrl,
         alertMsg,
       };
       if (!cfg.noExitCode && globalThis.process) {
@@ -563,29 +721,88 @@ async function openOrRefreshQrModal({ cfg, isRefresh }) {
       }
       console.log(JSON.stringify(secOut));
       return secOut;
+    };
+
+    const postClickDialogs = await dismissDialogs(page);
+    dialogMsgs.push(...postClickDialogs.map((d) => d.message));
+    const postClickUrl = await safePageUrl(page, dialogMsgs);
+
+    const earlyCheck = await page
+      .evaluate(() => {
+        const img = document.querySelector("#authQrImg");
+        const src = img?.getAttribute("src") || "";
+        const popup = document.getElementById("layer-popup-qr");
+        const modalVisible =
+          popup && popup.classList && typeof popup.classList.contains === "function"
+            ? popup.classList.contains("active")
+            : true;
+        const alerts = Array.isArray(window.__qrAlerts) ? window.__qrAlerts.slice() : [];
+        return { src, modalVisible, alerts };
+      })
+      .catch(() => ({ src: "", modalVisible: false, alerts: [] }));
+
+    if (
+      postClickUrl.includes("installSecurity") ||
+      dialogMsgs.some((m) => isSecurityInstallAlertMessage(m)) ||
+      earlyCheck.alerts.some((m) => isSecurityInstallAlertMessage(m))
+    ) {
+      return emitSecurityHandoff(postClickUrl);
     }
 
-    await page.waitForSelector(QR_IMAGE_SELECTOR, { state: "visible", timeout: 10_000 });
-    await page.waitForSelector(QR_CONFIRM_BUTTON_SELECTOR, {
-      state: "visible",
-      timeout: 10_000,
-    });
+    if (
+      earlyCheck.alerts.length > 0 &&
+      (!earlyCheck.modalVisible || !earlyCheck.src || earlyCheck.src.includes("/pages/main/qr.png"))
+    ) {
+      const failOut = {
+        ok: false,
+        status: "QR_OPEN_FAILED",
+        error_code: "QR_OPEN_FAILED",
+        op: cfg.op,
+        taskSpaceId: task.spaceId,
+        pageLabel: page.label || "p1",
+        alertMsgs: earlyCheck.alerts,
+      };
+      if (!cfg.noExitCode && globalThis.process) {
+        globalThis.process.exitCode = 2;
+      }
+      console.log(JSON.stringify(failOut));
+      return failOut;
+    }
 
-    if (typeof page.waitForFunction === "function") {
-      await page
-        .waitForFunction(
-          () => {
-            if (Array.isArray(window.__qrAlerts) && window.__qrAlerts.length > 0) {
-              return true;
-            }
-            const img = document.querySelector("#authQrImg");
-            const src = img?.getAttribute("src") || "";
-            return Boolean(src && !src.includes("/pages/main/qr.png"));
-          },
-          undefined,
-          { timeout: 8_000 }
-        )
-        .catch(() => {});
+    try {
+      await page.waitForSelector(QR_IMAGE_SELECTOR, { state: "visible", timeout: 5_000 });
+      await page.waitForSelector(QR_CONFIRM_BUTTON_SELECTOR, {
+        state: "visible",
+        timeout: 5_000,
+      });
+    } catch (selErr) {
+      if (isUserTakeoverError(selErr)) throw selErr;
+      const afterSelUrl = await safePageUrl(page, dialogMsgs).catch(() => "");
+      const lateAlerts = await page
+        .evaluate(() => (Array.isArray(window.__qrAlerts) ? window.__qrAlerts.slice() : []))
+        .catch(() => []);
+      if (
+        afterSelUrl.includes("installSecurity") ||
+        dialogMsgs.some((m) => isSecurityInstallAlertMessage(m)) ||
+        lateAlerts.some((m) => isSecurityInstallAlertMessage(m))
+      ) {
+        return emitSecurityHandoff(afterSelUrl);
+      }
+      const failOut = {
+        ok: false,
+        status: "QR_OPEN_FAILED",
+        error_code: lateAlerts.length > 0 ? "QR_OPEN_FAILED" : "QR_IMAGE_NOT_READY",
+        op: cfg.op,
+        taskSpaceId: task.spaceId,
+        pageLabel: page.label || "p1",
+        alertMsgs: lateAlerts,
+        message: String(selErr?.message || selErr),
+      };
+      if (!cfg.noExitCode && globalThis.process) {
+        globalThis.process.exitCode = 2;
+      }
+      console.log(JSON.stringify(failOut));
+      return failOut;
     }
 
     // Re-ensure window.alert override stays active while space remains open for Step 2
@@ -594,6 +811,27 @@ async function openOrRefreshQrModal({ cfg, isRefresh }) {
     const qrData = await page.evaluate(() => {
       const img = document.querySelector("#authQrImg");
       const src = img?.getAttribute("src") || "";
+      const popup = document.getElementById("layer-popup-qr");
+      let modalVisible = true;
+      if (popup && popup.classList && typeof popup.classList.contains === "function") {
+        modalVisible = popup.classList.contains("active");
+      } else if (img && typeof window.getComputedStyle === "function") {
+        const cs = window.getComputedStyle(img);
+        modalVisible = cs?.display !== "none" && cs?.visibility !== "hidden";
+      }
+      let clipRect = null;
+      const clipTarget = popup || img;
+      if (clipTarget && typeof clipTarget.getBoundingClientRect === "function") {
+        const r = clipTarget.getBoundingClientRect();
+        if (r && r.width > 16 && r.height > 16 && r.x >= 0 && r.y >= 0) {
+          clipRect = {
+            x: Math.floor(r.x),
+            y: Math.floor(r.y),
+            width: Math.ceil(r.width),
+            height: Math.ceil(r.height),
+          };
+        }
+      }
       const elapsedEl = document.getElementById("elapsedTime");
       const elapsedText = elapsedEl?.textContent?.trim() || "";
       const bodyText = document.body?.innerText || "";
@@ -601,19 +839,19 @@ async function openOrRefreshQrModal({ cfg, isRefresh }) {
       const alerts = Array.isArray(window.__qrAlerts) ? window.__qrAlerts.slice() : [];
       return {
         src,
+        modalVisible,
+        clipRect,
         timer: elapsedText || (timerMatch ? timerMatch[1] : null),
         alerts,
       };
     });
 
-    if (
-      (!qrData.src || qrData.src.includes("/pages/main/qr.png")) &&
-      qrData.alerts.length > 0
-    ) {
+    // Fail closed whenever no genuine QR image was loaded (never screenshot a blank/placeholder modal!)
+    if (!qrData.modalVisible || !qrData.src || qrData.src.includes("/pages/main/qr.png")) {
       const failOut = {
         ok: false,
         status: "QR_OPEN_FAILED",
-        error_code: "QR_OPEN_FAILED",
+        error_code: qrData.alerts.length > 0 ? "QR_OPEN_FAILED" : "QR_IMAGE_NOT_READY",
         op: cfg.op,
         taskSpaceId: task.spaceId,
         pageLabel: page.label || "p1",
@@ -636,7 +874,10 @@ async function openOrRefreshQrModal({ cfg, isRefresh }) {
       await fs.writeFile(normalizedQrOut, Buffer.from(base64Match[1], "base64"));
     } else {
       captureMethod = "page-screenshot";
-      await page.screenshot({ path: posixQrOut });
+      await page.screenshot({
+        path: posixQrOut,
+        ...(qrData.clipRect ? { clip: qrData.clipRect } : {}),
+      });
     }
 
     // Intentionally do NOT call task.finish() here: leave space open for Step 2 (`?op=watch`)!
@@ -713,12 +954,15 @@ async function watchQrAutoLogin(cfg) {
     const { task, reclaimedFromUser } = acquired;
     const { page } = await resolveResponsivePage(task, {
       allowAdoptUserPage: reclaimedFromUser,
+      preferredLabel: cfg.pageLabel,
     });
 
     const dialogMsgs = [];
     const collectedQrAlerts = [];
     const deadline = Date.now() + cfg.timeoutMs;
     let consecutiveErrors = 0;
+    let consecutiveMissingQrFn = 0;
+    let knownRedirectUrl = null;
     let timeoutReason = "TIMEOUT_ELAPSED";
     let lastTimer = null;
 
@@ -743,7 +987,7 @@ async function watchQrAutoLogin(cfg) {
         dialogMsgs.push(...stepDialogs.map((d) => d.message));
 
         const curUrl = await safePageUrl(page, dialogMsgs);
-        if (isAuthenticatedTargetUrl(curUrl, cfg.fixtureSuccessUrl)) {
+        if (isAuthenticatedMainframeUrl(curUrl, cfg.fixtureSuccessUrl)) {
           const loggedInOut = await finalizeAuthenticatedKmmboxSession({
             task,
             page,
@@ -775,6 +1019,21 @@ async function watchQrAutoLogin(cfg) {
           return secOut;
         }
 
+        // Wait cleanly if already transiting an intermediate kmmbox SSO redirect
+        if (isIntermediateKmmboxRedirectUrl(curUrl)) {
+          consecutiveErrors = 0;
+          consecutiveMissingQrFn = 0;
+          const remSso = deadline - Date.now();
+          if (remSso <= 0) break;
+          const ssoWait = Math.min(400, cfg.pollIntervalMs, remSso);
+          if (typeof page.waitForTimeout === "function") {
+            await page.waitForTimeout(ssoWait);
+          } else {
+            await sleep(ssoWait);
+          }
+          continue;
+        }
+
         const pollState = await page.evaluate(() => {
           if (!Array.isArray(window.__qrAlerts)) {
             window.__qrAlerts = [];
@@ -788,14 +1047,83 @@ async function watchQrAutoLogin(cfg) {
           };
           window.__qrAlertInstalled = true;
 
+          if (!window.__qrHooksInstalled) {
+            window.__qrHooksInstalled = true;
+            if (typeof window.addEventListener === "function") {
+              window.addEventListener("beforeunload", () => {
+                window.__qrRedirectStartedAt = Date.now();
+              });
+            }
+            if (
+              window.jQuery &&
+              typeof window.jQuery === "function" &&
+              typeof window.jQuery(document)?.ajaxSuccess === "function"
+            ) {
+              window.jQuery(document).ajaxSuccess((_evt, _xhr, settings, data) => {
+                const reqUrl = String(settings?.url || "");
+                if (reqUrl.includes("qrComplete") && data && data.result && data.redirectURL) {
+                  window.__qrRedirectUrl = String(data.redirectURL);
+                  window.__qrRedirectStartedAt = Date.now();
+                }
+              });
+            }
+            if (typeof window.XMLHttpRequest === "function" && window.XMLHttpRequest.prototype) {
+              const origOpen = window.XMLHttpRequest.prototype.open;
+              const origSend = window.XMLHttpRequest.prototype.send;
+              if (typeof origOpen === "function" && typeof origSend === "function") {
+                window.XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+                  this.__qrReqUrl = String(url || "");
+                  return origOpen.call(this, method, url, ...rest);
+                };
+                window.XMLHttpRequest.prototype.send = function (...args) {
+                  if (
+                    String(this.__qrReqUrl || "").includes("qrComplete") &&
+                    typeof this.addEventListener === "function"
+                  ) {
+                    this.addEventListener("load", () => {
+                      try {
+                        const parsed = JSON.parse(String(this.responseText || ""));
+                        if (parsed && parsed.result && parsed.redirectURL) {
+                          window.__qrRedirectUrl = String(parsed.redirectURL);
+                          window.__qrRedirectStartedAt = Date.now();
+                        }
+                      } catch {}
+                    });
+                  }
+                  return origSend.apply(this, args);
+                };
+              }
+            }
+          }
+
           const timer = document.getElementById("elapsedTime")?.textContent?.trim() || null;
           const popup = document.getElementById("layer-popup-qr");
-          const popupClosed = Boolean(popup && !popup.classList.contains("active"));
+          const popupClosed = Boolean(
+            popup &&
+              popup.classList &&
+              typeof popup.classList.contains === "function" &&
+              !popup.classList.contains("active")
+          );
           const alerts = window.__qrAlerts.slice(-10);
           const hasCountdownExpiredAlert = alerts.some((m) => /인증시간이\s*초과/.test(m));
+          const redirectUrl =
+            typeof window.__qrRedirectUrl === "string" && window.__qrRedirectUrl
+              ? window.__qrRedirectUrl
+              : null;
+          const redirectInFlight = Boolean(
+            redirectUrl ||
+              (typeof window.__qrRedirectStartedAt === "number" &&
+                Date.now() - window.__qrRedirectStartedAt < 20_000)
+          );
 
-          if (hasCountdownExpiredAlert || (popupClosed && alerts.length > 0 && hasCountdownExpiredAlert)) {
+          if (redirectInFlight) {
+            return { action: "redirecting", timer, alerts, redirectUrl };
+          }
+          if (hasCountdownExpiredAlert) {
             return { action: "expired", timer, alerts };
+          }
+          if (popupClosed) {
+            return { action: "modal_closed", timer, alerts };
           }
 
           const loadingEl = document.getElementById("loading");
@@ -812,10 +1140,13 @@ async function watchQrAutoLogin(cfg) {
             return { action: "missing_qr_fn", timer, alerts };
           }
           window.qrCodeLogin();
-          return { action: "polled", timer, alerts };
+          return { action: "polled", timer, alerts, redirectUrl };
         });
 
         consecutiveErrors = 0;
+        if (pollState?.redirectUrl) {
+          knownRedirectUrl = pollState.redirectUrl;
+        }
         if (pollState?.timer) {
           lastTimer = pollState.timer;
         }
@@ -831,6 +1162,33 @@ async function watchQrAutoLogin(cfg) {
           timeoutReason = "QR_COUNTDOWN_EXPIRED";
           break;
         }
+        if (pollState?.action === "modal_closed") {
+          timeoutReason = "QR_MODAL_CLOSED";
+          break;
+        }
+        if (pollState?.action === "missing_qr_fn") {
+          consecutiveMissingQrFn++;
+          if (consecutiveMissingQrFn >= 3) {
+            const notReadyOut = {
+              ok: false,
+              status: "QR_PAGE_NOT_READY",
+              error_code: "QR_PAGE_NOT_READY",
+              op: "watch",
+              taskSpaceId: task.spaceId,
+              pageLabel: page.label || "p1",
+              url: curUrl,
+              message:
+                "현재 탭에 mail.korea.kr QR 로그인 함수(window.qrCodeLogin)가 존재하지 않습니다. 먼저 ?op=open 으로 QR 모달을 여십시오.",
+            };
+            if (!cfg.noExitCode && globalThis.process) {
+              globalThis.process.exitCode = 2;
+            }
+            console.log(JSON.stringify(notReadyOut));
+            return notReadyOut;
+          }
+        } else {
+          consecutiveMissingQrFn = 0;
+        }
       } catch (err) {
         if (isUserTakeoverError(err) || (await checkLiveSpaceTakeover(task.spaceId, task))) {
           const takeoverOut = buildUserTakeoverPayload("watch", task.spaceId);
@@ -843,10 +1201,35 @@ async function watchQrAutoLogin(cfg) {
 
         if (isTransientNavigationRaceError(err) || isPageUnresponsiveError(err)) {
           consecutiveErrors++;
-          await sleep(Math.min(1_000, cfg.pollIntervalMs));
+          const navWasStopped = Boolean(
+            err?.stopped === true ||
+              /navigation had started but not committed/i.test(String(err?.message || ""))
+          );
+
+          if (navWasStopped && typeof page.goto === "function") {
+            const capturedRedirect =
+              knownRedirectUrl ||
+              (await page
+                .evaluate(() =>
+                  typeof window.__qrRedirectUrl === "string" ? window.__qrRedirectUrl : null
+                )
+                .catch(() => null));
+            if (
+              capturedRedirect &&
+              isSafeRedirectResumeUrl(capturedRedirect, cfg.fixtureSuccessUrl, cfg.fixtureUrl)
+            ) {
+              knownRedirectUrl = capturedRedirect;
+              const gotoBudget = Math.min(45_000, Math.max(20_000, deadline - Date.now()));
+              await page.goto(capturedRedirect, { timeout: gotoBudget }).catch(() => {});
+              consecutiveErrors = 0;
+            }
+          } else {
+            await sleep(Math.min(1_000, cfg.pollIntervalMs));
+          }
+
           try {
             const afterErrUrl = await safePageUrl(page, dialogMsgs);
-            if (isAuthenticatedTargetUrl(afterErrUrl, cfg.fixtureSuccessUrl)) {
+            if (isAuthenticatedMainframeUrl(afterErrUrl, cfg.fixtureSuccessUrl)) {
               const loggedInOut = await finalizeAuthenticatedKmmboxSession({
                 task,
                 page,
@@ -897,7 +1280,7 @@ async function watchQrAutoLogin(cfg) {
       const endDialogs = await dismissDialogs(page);
       dialogMsgs.push(...endDialogs.map((d) => d.message));
       const finalCheckUrl = await safePageUrl(page, dialogMsgs);
-      if (isAuthenticatedTargetUrl(finalCheckUrl, cfg.fixtureSuccessUrl)) {
+      if (isAuthenticatedMainframeUrl(finalCheckUrl, cfg.fixtureSuccessUrl)) {
         const loggedInOut = await finalizeAuthenticatedKmmboxSession({
           task,
           page,
@@ -990,10 +1373,10 @@ async function cancelQrLogin(cfg) {
     const { task } = acquired;
     let page = null;
     try {
-      const resolved = await resolveResponsivePage(task);
+      const resolved = await resolveResponsivePage(task, { preferredLabel: cfg.pageLabel });
       page = resolved.page;
       const curUrl = await safePageUrl(page);
-      if (!cfg.force && isAuthenticatedTargetUrl(curUrl, cfg.fixtureSuccessUrl)) {
+      if (!cfg.force && isAuthenticatedMainframeUrl(curUrl, cfg.fixtureSuccessUrl)) {
         // Never destroy an already-logged-in Warm Tab via qr_login cancel
         const keepOut = await finalizeAuthenticatedKmmboxSession({
           task,
@@ -1067,6 +1450,9 @@ function parseQrCliInputs(overrides = null) {
   }
 
   const spaceIdRaw = overrides?.spaceIdRaw ?? overrides?.spaceId ?? urlParams.get("spaceId") ?? getArg("--space-id");
+  const pageLabel = String(
+    overrides?.pageLabel ?? urlParams.get("pageLabel") ?? getArg("--page-label") ?? ""
+  ).trim();
   const spaceName =
     String(
       overrides?.spaceName ?? urlParams.get("spaceName") ?? getArg("--space-name") ?? ""
@@ -1076,11 +1462,14 @@ function parseQrCliInputs(overrides = null) {
     overrides?.stateFilePath ?? overrides?.stateFile ?? urlParams.get("stateFile") ?? getArg("--state-file") ?? "";
   const stateFilePath = resolveStateFilePath(stateFileRaw);
 
+  const isAllowedLocalFixtureUrl = (u) =>
+    u.startsWith("file:///") || u.startsWith("http://127.0.0.1:");
+
   const fixtureUrl = String(
     overrides?.fixtureUrl ?? urlParams.get("fixtureUrl") ?? getArg("--fixture-url") ?? ""
   ).trim();
-  if (fixtureUrl && !fixtureUrl.startsWith("file:///")) {
-    throw new Error("QR_ARG_ERROR: fixtureUrl must be a local file:/// URL.");
+  if (fixtureUrl && !isAllowedLocalFixtureUrl(fixtureUrl)) {
+    throw new Error("QR_ARG_ERROR: fixtureUrl must be a local file:/// or http://127.0.0.1 URL.");
   }
 
   const fixtureSuccessUrl = String(
@@ -1089,8 +1478,10 @@ function parseQrCliInputs(overrides = null) {
       getArg("--fixture-success-url") ??
       ""
   ).trim();
-  if (fixtureSuccessUrl && !fixtureSuccessUrl.startsWith("file:///")) {
-    throw new Error("QR_ARG_ERROR: fixtureSuccessUrl must be a local file:/// URL.");
+  if (fixtureSuccessUrl && !isAllowedLocalFixtureUrl(fixtureSuccessUrl)) {
+    throw new Error(
+      "QR_ARG_ERROR: fixtureSuccessUrl must be a local file:/// or http://127.0.0.1 URL."
+    );
   }
 
   const timeoutMs = parsePositiveIntOrDefault(
@@ -1133,6 +1524,7 @@ function parseQrCliInputs(overrides = null) {
     op,
     qrOutPath,
     spaceIdRaw,
+    pageLabel,
     spaceName,
     stateFilePath,
     fixtureUrl,

@@ -117,20 +117,19 @@ Never log out automatically at the end of a mail task. **Only** when the user ex
 
 ## Defense Layer 2: Dual-Path Re-Authentication When Expired
 
-When Step 1A returns `SESSION_EXPIRED`, first create a fresh agent `taskSpace` for login (never touching Space 0):
+Do **not** assume the user has a second screen to scan a QR code. First choose the login path matching the user's current device:
+
+- If the user has not stated their device situation, ask in-session via `ask_question` (before opening any extra browser tab):
+  - `(Recommended) ID / OTP 로그인 — 스마트폰 1대로 원격 접속 중일 때`
+  - `모바일 공무원증 QR 로그인 — PC·태블릿 등 보조화면이 있을 때`
+  - `로그인 취소`
+- For **Path B (`모바일 공무원증 QR 로그인`)**, proceed directly to **Path B — Step 1**: [`scripts/qr_login.mjs?op=open`](scripts/qr_login.mjs) automatically acquires or creates the `"korea-mail-handling"` login `taskSpace` (never touching Space 0).
+- For **Path A (`ID / OTP 로그인`)**, create a fresh agent `taskSpace` for login (never touching Space 0; if the user later cancels, close it via `await task.finish({ keep: [] })`):
 
 ```js
 const task = await taskSpace("korea-mail-handling");
 console.log(JSON.stringify({ status: "LOGIN_SPACE_READY", taskSpaceId: task.spaceId }));
 ```
-
-Do **not** assume the user has a second screen to scan a QR code. Choose the login path matching the user's current device:
-
-- If the user has not stated their device situation, ask in-session via `ask_question`:
-  - `(Recommended) ID / OTP 로그인 — 스마트폰 1대로 원격 접속 중일 때`
-  - `모바일 공무원증 QR 로그인 — PC·태블릿 등 보조화면이 있을 때`
-  - `로그인 취소`
-- If the user cancels, resume `taskSpace(SPACE_ID)` and call `await task.finish({ keep: [] })`.
 
 ---
 
@@ -401,14 +400,14 @@ console.log({ qrSelector: "li.no3 a", qrImg: "#authQrImg", qrOut: QR_OUT });
 
 **Do NOT ask the user to click `"스캔 완료"` in chat before polling!** Immediately after Step 1 returns `QR_READY` (in the **same** turn):
 
-1. **Create/update user-facing artifact `<ARTIFACT_DIR>/korea-mail-qr-login.md`:**
+1. **Create/update user-facing artifact `<ARTIFACT_DIR>/korea-mail-qr-login.md`** (`ArtifactMetadata`: `UserFacing: true`, `RequestFeedback: false`):
    - Embed `![모바일 공무원증 QR 코드](file:///<ARTIFACT_DIR>/korea-mail-qr.png)` and display the remaining validity window (`유효시간`, ~2 minutes).
    - Instruct the user to open the `모바일 공무원증` app on their smartphone and scan the QR code — login completes **automatically** within ~2 seconds of phone authentication without needing a chat reply.
    - **Critical User Takeover Warning:** Explicitly warn the user in `<ARTIFACT_DIR>/korea-mail-qr-login.md` **NOT to click inside the `ego-browser` window** while QR auto-watch is running, because clicking inside `ego-browser` activates Ego Lite User Takeover (`ownership: "agentDelegatedToUser"`) and pauses automation.
-2. **Launch `?op=watch` immediately** (e.g. via `run_command` with `WaitMsBeforeAsync: 5000` and `NotificationTimeoutSeconds: 120` so it watches in the background while the user views the QR artifact):
+2. **Launch `?op=watch` immediately in the background** via `run_command` with `WaitMsBeforeAsync: 500` and `NotificationTimeoutSeconds: 120` (pass `&pageLabel=<pageLabel>` if Step 1 recovered onto a new tab label), then **end your turn** with a short prompt pointing to the QR artifact (do NOT busy-poll `manage_task` — Antigravity automatically wakes you when `?op=watch` finishes!):
 
 ```powershell
-ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/qr_login.mjs?op=watch&spaceId=<taskSpaceId>&timeoutMs=110000')"
+ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/qr_login.mjs?op=watch&spaceId=<taskSpaceId>&pageLabel=<pageLabel>&timeoutMs=110000')"
 ```
 
 ```js

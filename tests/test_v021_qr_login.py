@@ -12,11 +12,14 @@ Automated unit, mock-simulator, and real Chromium E2E tests for korea-mail-handl
 from __future__ import annotations
 
 import base64
+import http.server
 import json
 import pathlib
 import shutil
+import socketserver
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 
@@ -766,7 +769,298 @@ class TestQrLoginUnitAndMockSimulator(unittest.TestCase):
         self.assertIn("?op=cancel", skill_text)
         self.assertIn("li.no3 a", skill_text)
         self.assertIn("agentDelegatedToUser", skill_text)
+        self.assertIn("WaitMsBeforeAsync: 500", skill_text)
         self.assertNotIn("스캔 완료 — 로그인 진행", skill_text)
+
+    def test_qr_failure_modes_intermediate_sso_delayed_security_multipage_recovery_and_popup_ranking(self) -> None:
+        qr_uri = (SCRIPTS_DIR / "qr_login.mjs").resolve().as_uri() + "?lib=1"
+        sm_uri = (SCRIPTS_DIR / "session_manager.mjs").resolve().as_uri() + "?lib=1"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            state_path = (tmp_dir / "reg-state.json").resolve().as_posix()
+            qr_out = (tmp_dir / "reg-qr.png").resolve().as_posix()
+
+            js = f"""
+            import fs from "node:fs/promises";
+            const qr = await import({json.dumps(qr_uri)});
+            const sm = await import({json.dumps(sm_uri)});
+
+            // 1. Blank/placeholder #authQrImg with 0 alerts (qrVerifyReq failure:null or >10s stall) -> QR_IMAGE_NOT_READY (never fake QR_READY!)
+            let screenshotCalledOnBlank = false;
+            const blankQrPage = {{
+              label: "p1",
+              async url() {{ return "https://mail.korea.kr/"; }},
+              async goto() {{}},
+              async waitForLoadState() {{}},
+              async waitForTimeout() {{}},
+              async waitForFunction() {{ throw new Error("Timeout 10000ms"); }},
+              async waitForSelector() {{}},
+              async info() {{ return {{}}; }},
+              async click() {{}},
+              async screenshot() {{ screenshotCalledOnBlank = true; }},
+              async evaluate(fn) {{
+                const prevW = globalThis.window, prevD = globalThis.document;
+                globalThis.window = {{ __qrAlerts: [] }};
+                globalThis.document = {{
+                  querySelector: (s) => s === "#authQrImg" ? {{ getAttribute: () => "", setAttribute() {{}} }} : null,
+                  getElementById: () => ({{ textContent: "1분 59초" }}),
+                  body: {{ innerText: "" }},
+                }};
+                try {{ return await fn("#authQrImg"); }}
+                finally {{ globalThis.window = prevW; globalThis.document = prevD; }}
+              }},
+            }};
+            globalThis.listTaskSpaces = async () => [{{ id: 101, name: "km-blank-qr", ownership: "agent", createdBy: "agent" }}];
+            globalThis.taskSpace = async () => ({{ spaceId: 101, pages: async () => [blankQrPage] }});
+            const rBlank = await qr.runQrLoginCli({{
+              op: "open",
+              spaceName: "km-blank-qr",
+              qrOut: {json.dumps(qr_out)},
+              stateFile: {json.dumps(state_path)},
+              noExitCode: true,
+            }});
+
+            // 2. qrVerifyReq returns {{ result: false }} -> pushes alert while #layer-popup-qr stays hidden -> QR_OPEN_FAILED without 10s selector crash
+            const hiddenErrPage = {{
+              label: "p1",
+              async url() {{ return "https://mail.korea.kr/"; }},
+              async goto() {{}},
+              async waitForLoadState() {{}},
+              async waitForTimeout() {{}},
+              async waitForFunction() {{ return true; }},
+              async waitForSelector() {{ throw new Error("Should not hang in waitForSelector when alert already fired"); }},
+              async info() {{ return {{}}; }},
+              async click() {{}},
+              async evaluate(fn) {{
+                const prevW = globalThis.window, prevD = globalThis.document;
+                globalThis.window = {{ __qrAlerts: ["QR 코드생성에 실패하였습니다.\\r\\n 다시 시도해 주세요."] }};
+                globalThis.document = {{
+                  querySelector: (s) => s === "#authQrImg"
+                    ? {{ getAttribute: () => "/resources/theme/default/images/pages/main/qr.png", setAttribute() {{}} }}
+                    : null,
+                  getElementById: (id) => id === "layer-popup-qr" ? {{ classList: {{ contains: () => false }} }} : null,
+                  body: {{ innerText: "" }},
+                }};
+                try {{ return await fn("#authQrImg"); }}
+                finally {{ globalThis.window = prevW; globalThis.document = prevD; }}
+              }},
+            }};
+            globalThis.listTaskSpaces = async () => [{{ id: 102, name: "km-hidden-err", ownership: "agent", createdBy: "agent" }}];
+            globalThis.taskSpace = async () => ({{ spaceId: 102, pages: async () => [hiddenErrPage] }});
+            const rHiddenErr = await qr.runQrLoginCli({{
+              op: "open",
+              spaceName: "km-hidden-err",
+              qrOut: {json.dumps(qr_out)},
+              stateFile: {json.dumps(state_path)},
+              noExitCode: true,
+            }});
+
+            // 3. Delayed /installSecurity.jsp navigation with suppressed alert -> SECURITY_HANDOFF (never crash)
+            let secClickedAt = 0;
+            const delayedSecPage = {{
+              label: "p1",
+              async url() {{
+                return (secClickedAt && Date.now() - secClickedAt >= 200)
+                  ? "https://mail.korea.kr/installSecurity.jsp"
+                  : "https://mail.korea.kr/";
+              }},
+              async goto() {{ secClickedAt = 0; }},
+              async waitForLoadState() {{}},
+              async waitForTimeout(ms) {{ await new Promise((r) => setTimeout(r, Math.min(ms, 250))); }},
+              async waitForFunction() {{ return true; }},
+              async waitForSelector() {{ throw new Error("Should not crash in waitForSelector"); }},
+              async info() {{ return {{}}; }},
+              async click(sel) {{ if (sel === "li.no3 a") secClickedAt = Date.now(); }},
+              async evaluate(fn) {{
+                const prevW = globalThis.window, prevD = globalThis.document;
+                globalThis.window = {{
+                  __qrAlerts: secClickedAt ? ["개인PC백신 프로그램이 설치되어야 인증서 로그인이 가능합니다."] : [],
+                }};
+                globalThis.document = {{ querySelector: () => null, getElementById: () => null }};
+                try {{ return await fn("#authQrImg"); }}
+                finally {{ globalThis.window = prevW; globalThis.document = prevD; }}
+              }},
+            }};
+            globalThis.listTaskSpaces = async () => [{{ id: 103, name: "km-sec-delay", ownership: "agent", createdBy: "agent" }}];
+            globalThis.taskSpace = async () => ({{ spaceId: 103, pages: async () => [delayedSecPage] }});
+            const rSecDelay = await qr.runQrLoginCli({{
+              op: "open",
+              spaceName: "km-sec-delay",
+              qrOut: {json.dumps(qr_out)},
+              stateFile: {json.dumps(state_path)},
+              noExitCode: true,
+            }});
+
+            // 4. Intermediate SSO URL (https://kmmbox.korea.kr/sso?ticket=xyz) -> waits until /mail/mainframe without calling qrCodeLogin()
+            qr.resetFinishGuardForTests();
+            let ssoStep = 0;
+            let qrFnCalledDuringSso = false;
+            const ssoPage = {{
+              label: "p1",
+              async url() {{
+                ssoStep++;
+                return ssoStep < 4
+                  ? "https://kmmbox.korea.kr/sso?ticket=xyz"
+                  : "https://kmmbox.korea.kr/mail/mainframe";
+              }},
+              async waitForLoadState() {{}},
+              async waitForTimeout() {{}},
+              async info() {{ return {{}}; }},
+              async evaluate(fn) {{
+                const fnSrc = String(fn || "");
+                if (fnSrc.includes("readyState")) return "complete";
+                if (ssoStep < 4) {{
+                  qrFnCalledDuringSso = true;
+                }}
+                return {{ dismissed: true, stillVisible: false, extended: true }};
+              }},
+            }};
+            globalThis.listTaskSpaces = async () => [{{ id: 104, name: "km-sso", ownership: "agent", createdBy: "agent" }}];
+            globalThis.taskSpace = async () => ({{
+              spaceId: 104,
+              ownership: "agent",
+              pages: async () => [ssoPage],
+              finish: async () => {{}},
+            }});
+            const rSso = await qr.runQrLoginCli({{
+              op: "watch",
+              spaceId: 104,
+              timeoutMs: 3000,
+              pollIntervalMs: 60,
+              stateFile: {json.dumps(state_path)},
+              noExitCode: true,
+            }});
+
+            // 5. Multi-page space [hungP1, liveQrP2] -> watch skips hungP1 and completes login on liveQrP2 without calling newPage()
+            qr.resetFinishGuardForTests();
+            let watchNewPageCalled = false;
+            const hungP1 = {{
+              label: "p1",
+              openedBy: "unknown",
+              async url() {{ return "https://mail.korea.kr/"; }},
+              async info() {{ return {{}}; }},
+              async evaluate() {{
+                const e = new Error("PageUnresponsiveError");
+                e.name = "PageUnresponsiveError";
+                throw e;
+              }},
+            }};
+            let p2Url = "https://mail.korea.kr/";
+            const liveQrP2 = {{
+              label: "p2",
+              async url() {{ return p2Url; }},
+              async waitForLoadState() {{}},
+              async waitForTimeout() {{}},
+              async info() {{ return {{}}; }},
+              async evaluate(fn) {{
+                if (p2Url.includes("kmmbox")) return {{ dismissed: true, stillVisible: false, extended: true }};
+                const prevW = globalThis.window, prevD = globalThis.document;
+                globalThis.window = {{
+                  __qrAlerts: [],
+                  qrCodeLogin() {{ p2Url = "https://kmmbox.korea.kr/mail/mainframe"; }},
+                }};
+                globalThis.document = {{ getElementById: () => null }};
+                try {{ return await fn(); }}
+                finally {{ globalThis.window = prevW; globalThis.document = prevD; }}
+              }},
+            }};
+            globalThis.listTaskSpaces = async () => [{{ id: 105, name: "km-multipage", ownership: "agent", createdBy: "agent" }}];
+            globalThis.taskSpace = async () => ({{
+              spaceId: 105,
+              ownership: "agent",
+              pages: async () => [hungP1, liveQrP2],
+              newPage: async () => {{ watchNewPageCalled = true; throw new Error("Unexpected newPage()"); }},
+              finish: async () => {{}},
+            }});
+            const rMulti = await qr.runQrLoginCli({{
+              op: "watch",
+              spaceId: 105,
+              timeoutMs: 2000,
+              pollIntervalMs: 60,
+              stateFile: {json.dumps(state_path)},
+              noExitCode: true,
+            }});
+
+            // 6. Popup tab ranking: /mail/mainframe preferred over /setting/userinformation popup tab
+            const adoptedLabels = [];
+            const mockTaskWithPopup = {{
+              pages: async () => [],
+              tabs: async () => [
+                {{ url: "https://kmmbox.korea.kr/setting/userinformation", active: true, page: {{ id: "popup" }} }},
+                {{ url: "https://kmmbox.korea.kr/mail/mainframe", active: false, page: {{ id: "mainframe" }} }},
+              ],
+              adopt: async (pg) => {{
+                adoptedLabels.push(pg.id);
+                return {{ label: "p1", id: pg.id }};
+              }},
+            }};
+            const chosenPrimary = await sm.resolveOrAdoptPrimaryPage(mockTaskWithPopup);
+
+            // 7. Blank tab without window.qrCodeLogin fails fast with QR_PAGE_NOT_READY
+            const aboutBlankPage = {{
+              label: "p1",
+              async url() {{ return "about:blank"; }},
+              async waitForTimeout() {{}},
+              async info() {{ return {{}}; }},
+              async evaluate(fn) {{
+                const prevW = globalThis.window, prevD = globalThis.document;
+                globalThis.window = {{ __qrAlerts: [] }};
+                globalThis.document = {{ getElementById: () => null }};
+                try {{ return await fn(); }}
+                finally {{ globalThis.window = prevW; globalThis.document = prevD; }}
+              }},
+            }};
+            globalThis.listTaskSpaces = async () => [{{ id: 106, name: "km-blank-watch", ownership: "agent", createdBy: "agent" }}];
+            globalThis.taskSpace = async () => ({{ spaceId: 106, ownership: "agent", pages: async () => [aboutBlankPage] }});
+            const rNotReady = await qr.runQrLoginCli({{
+              op: "watch",
+              spaceId: 106,
+              timeoutMs: 10000,
+              pollIntervalMs: 50,
+              stateFile: {json.dumps(state_path)},
+              noExitCode: true,
+            }});
+
+            console.log(JSON.stringify({{
+              rBlank,
+              screenshotCalledOnBlank,
+              rHiddenErr,
+              rSecDelay,
+              rSso,
+              qrFnCalledDuringSso,
+              rMulti,
+              watchNewPageCalled,
+              chosenPrimary,
+              adoptedLabels,
+              rNotReady,
+            }}));
+            """
+            res = self._run_node_module(js)
+            self.assertFalse(res["rBlank"]["ok"])
+            self.assertEqual(res["rBlank"]["status"], "QR_OPEN_FAILED")
+            self.assertEqual(res["rBlank"]["error_code"], "QR_IMAGE_NOT_READY")
+            self.assertFalse(res["screenshotCalledOnBlank"])
+
+            self.assertFalse(res["rHiddenErr"]["ok"])
+            self.assertEqual(res["rHiddenErr"]["status"], "QR_OPEN_FAILED")
+            self.assertEqual(res["rHiddenErr"]["error_code"], "QR_OPEN_FAILED")
+
+            self.assertEqual(res["rSecDelay"]["status"], "SECURITY_HANDOFF")
+            self.assertIn("installSecurity.jsp", res["rSecDelay"]["url"])
+
+            self.assertEqual(res["rSso"]["status"], "LOGGED_IN")
+            self.assertEqual(res["rSso"]["url"], "https://kmmbox.korea.kr/mail/mainframe")
+            self.assertFalse(res["qrFnCalledDuringSso"])
+
+            self.assertEqual(res["rMulti"]["status"], "LOGGED_IN")
+            self.assertEqual(res["rMulti"]["pageLabel"], "p2")
+            self.assertFalse(res["watchNewPageCalled"])
+
+            self.assertEqual(res["chosenPrimary"]["id"], "mainframe")
+            self.assertEqual(res["adoptedLabels"], ["mainframe"])
+
+            self.assertEqual(res["rNotReady"]["status"], "QR_PAGE_NOT_READY")
+            self.assertEqual(res["rNotReady"]["error_code"], "QR_PAGE_NOT_READY")
 
 
 @unittest.skipUnless(EGO_BIN is not None, "ego-browser CLI required for real Chromium QR Login E2E")
@@ -908,6 +1202,157 @@ class TestRealChromiumQrLoginE2E(unittest.TestCase):
                 live_state_before,
                 "Live session-state.json must NEVER be modified by tests!",
             )
+
+    def test_real_chromium_slow_16s_redirect_recovery_without_reconsuming_qr_token(self) -> None:
+        """Verifies >15s EGO_PAGE_UNRESPONSIVE (stopped:true) navigation recovery via captured qrComplete.json redirectURL."""
+        pre_spaces = self._list_spaces()
+        pre_space_ids = {s["id"] for s in pre_spaces}
+        live_state_before = LIVE_STATE_FILE.read_text(encoding="utf-8") if LIVE_STATE_FILE.exists() else None
+
+        stats = {"qr_complete_calls": 0, "mainframe_hits": 0}
+        mainframe_body = _build_kmmbox_post_qr_mainframe_html().encode("utf-8")
+
+        class _DaemonServer(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        srv_port_box: list[int] = []
+
+        class _SlowRedirectHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                try:
+                    if self.path.startswith("/login"):
+                        login_doc = f"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8"/></head><body>
+                        <ul><li class="no3"><a href="javascript:void(0);">모바일 공무원증</a></li></ul>
+                        <div id="loading" style="display:none"></div>
+                        <div id="layer-popup-qr">
+                          <img id="authQrImg" src="/resources/theme/default/images/pages/main/qr.png" />
+                          <span id="elapsedTime">1분 59초</span>
+                          <button id="qrLoginButton" onclick="window.qrCodeLogin();">확인</button>
+                          <button id="qrLoginClose">취소</button>
+                        </div>
+                        <script>
+                        document.querySelector("li.no3 a").addEventListener("click", (e) => {{
+                          e.preventDefault();
+                          document.getElementById("authQrImg").setAttribute("src", "data:image/png;base64,{PNG_QR_1_B64}");
+                          document.getElementById("layer-popup-qr").classList.add("active");
+                        }});
+                        window.qrCodeLogin = function() {{
+                          document.getElementById("loading").style.display = "block";
+                          const xhr = new XMLHttpRequest();
+                          xhr.open("POST", "/auth/qrComplete.json", true);
+                          xhr.onload = function() {{
+                            document.getElementById("loading").style.display = "none";
+                            const data = JSON.parse(xhr.responseText);
+                            if (data.result) {{
+                              window.location.href = data.redirectURL;
+                            }} else {{
+                              alert(data.errMsg || "ERROR");
+                            }}
+                          }};
+                          xhr.send();
+                        }};
+                        </script></body></html>""".encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/html; charset=utf-8")
+                        self.end_headers()
+                        self.wfile.write(login_doc)
+                    elif self.path.startswith("/mail/mainframe"):
+                        stats["mainframe_hits"] += 1
+                        if stats["mainframe_hits"] == 1:
+                            # Exceed ego-browser's 15s pending-navigation bound so stopped:true fires!
+                            time.sleep(16.2)
+                        else:
+                            time.sleep(0.2)
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/html; charset=utf-8")
+                        self.end_headers()
+                        self.wfile.write(mainframe_body)
+                    elif self.path.startswith("/logout"):
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/html; charset=utf-8")
+                        self.end_headers()
+                        self.wfile.write(b"<!DOCTYPE html><html><body>Logged Out</body></html>")
+                except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                    pass
+
+            def do_POST(self) -> None:
+                try:
+                    if self.path.startswith("/auth/qrComplete.json"):
+                        stats["qr_complete_calls"] += 1
+                        if stats["qr_complete_calls"] == 1:
+                            payload = {
+                                "result": True,
+                                "redirectURL": f"http://127.0.0.1:{srv_port_box[0]}/mail/mainframe",
+                            }
+                        else:
+                            payload = {"result": False, "errMsg": "TOKEN_ALREADY_CONSUMED"}
+                        raw = json.dumps(payload).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.end_headers()
+                        self.wfile.write(raw)
+                except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                    pass
+
+        srv = _DaemonServer(("127.0.0.1", 0), _SlowRedirectHandler)
+        port = srv.server_address[1]
+        srv_port_box.append(port)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        iso_space = f"km-e2e-slow-{int(time.time() * 1000)}"
+        qr_uri = (SCRIPTS_DIR / "qr_login.mjs").resolve().as_uri()
+        login_http_url = f"http://127.0.0.1:{port}/login"
+        mainframe_http_url = f"http://127.0.0.1:{port}/mail/mainframe"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            state_file = tmp_dir / "slow-state.json"
+            state_q = state_file.resolve().as_posix()
+            qr_png = tmp_dir / "slow-qr.png"
+            qr_png_q = qr_png.resolve().as_posix()
+
+            try:
+                p_open, out_open = self._ego_eval(
+                    f"await import('{qr_uri}?op=open&qrOut={qr_png_q}&fixtureUrl={login_http_url}&fixtureSuccessUrl={mainframe_http_url}&stateFile={state_q}&spaceName={iso_space}');"
+                )
+                self.assertEqual(p_open.returncode, 0, out_open)
+                r_open = self._parse_last_json_obj(out_open)
+                self.assertEqual(r_open["status"], "QR_READY")
+                slow_space_id = r_open["taskSpaceId"]
+                self.assertNotIn(slow_space_id, pre_space_ids)
+
+                p_watch, out_watch = self._ego_eval(
+                    f"await import('{qr_uri}?op=watch&spaceId={slow_space_id}&timeoutMs=35000&pollIntervalMs=300&fixtureUrl={login_http_url}&fixtureSuccessUrl={mainframe_http_url}&stateFile={state_q}&spaceName={iso_space}');"
+                )
+                self.assertEqual(p_watch.returncode, 0, out_watch)
+                r_watch = self._parse_last_json_obj(out_watch)
+                self.assertEqual(r_watch["status"], "LOGGED_IN")
+                self.assertTrue(r_watch["keptWarmTab"])
+                self.assertTrue(r_watch["ipOverlayDismissed"])
+                self.assertEqual(
+                    stats["qr_complete_calls"],
+                    1,
+                    "One-time qrComplete.json token must NEVER be called a second time after ego-browser stops >15s nav!",
+                )
+                self.assertGreaterEqual(stats["mainframe_hits"], 2)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                cur_spaces = self._list_spaces()
+                for s in cur_spaces:
+                    if s["id"] not in pre_space_ids and s["id"] != 0 and s.get("createdBy") == "agent":
+                        self._ego_eval(
+                            f"const t = ({json.dumps(s['ownership'])} === 'user') ? await claimTaskSpace({s['id']}) : await taskSpace({s['id']}); await t.finish({{ keep: [] }});"
+                        )
+
+        post_spaces = self._list_spaces()
+        self.assertEqual({s["id"] for s in post_spaces}, pre_space_ids)
+        if live_state_before is not None:
+            self.assertEqual(LIVE_STATE_FILE.read_text(encoding="utf-8"), live_state_before)
 
 
 if __name__ == "__main__":

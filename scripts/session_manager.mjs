@@ -283,30 +283,49 @@ export async function attachToExistingSpaceEntry(entry) {
   return globalThis.taskSpace(entry.id);
 }
 
+function scoreKoreaMailTabUrl(urlStr) {
+  const u = String(urlStr || "");
+  if (!u) return 0;
+  if (/^https:\/\/kmmbox\.korea\.kr\/(?:mail|card)(?:\/|$|\?|#)/.test(u)) return 4;
+  if (u.startsWith("https://kmmbox.korea.kr/") && !u.includes("/setting/")) return 3;
+  if (u.startsWith("https://mail.korea.kr/")) return 2;
+  if (u.includes("korea.kr")) return 1;
+  return 0;
+}
+
 export async function resolveOrAdoptPrimaryPage(task) {
   if (typeof task.pages === "function") {
     const managed = await task.pages();
     if (Array.isArray(managed) && managed.length > 0) {
+      let bestPage = managed[0];
+      let bestScore = -1;
       for (const p of managed) {
         try {
           const u = await p.url();
-          if (typeof u === "string" && u.includes("korea.kr")) {
-            return p;
+          const score = scoreKoreaMailTabUrl(u);
+          if (score > bestScore) {
+            bestScore = score;
+            bestPage = p;
           }
         } catch {}
       }
-      return managed[0];
+      return bestPage;
     }
   }
 
   if (typeof task.tabs === "function") {
     const tabs = await task.tabs();
     if (Array.isArray(tabs) && tabs.length > 0) {
-      const preferred =
-        tabs.find((t) => typeof t.url === "string" && t.url.includes("kmmbox.korea.kr")) ||
-        tabs.find((t) => typeof t.url === "string" && t.url.includes("korea.kr")) ||
-        tabs.find((t) => t.active) ||
-        tabs[0];
+      const scored = tabs
+        .map((t, idx) => ({ t, idx, score: scoreKoreaMailTabUrl(t?.url) }))
+        .sort((a, b) => {
+          if (b.score !== a.score) return b.score - a.score;
+          const aActive = a.t?.active ? 1 : 0;
+          const bActive = b.t?.active ? 1 : 0;
+          if (bActive !== aActive) return bActive - aActive;
+          return a.idx - b.idx;
+        });
+      const preferred = scored[0]?.t;
       if (preferred) {
         if (preferred.label) {
           return task.page(preferred.label);
