@@ -1608,7 +1608,9 @@ class TestDraftValidationAndSkillMetadata(unittest.TestCase):
 
     def test_skill_v020_version_and_gitignore_contracts(self) -> None:
         skill_text = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn('version: "0.2.1"', skill_text)
+        self.assertIn("name: es0-koreamail-handler", skill_text)
+        self.assertIn('version: "0.2.2"', skill_text)
+        self.assertIn("es0-KoreaMail_Handler/scripts/", skill_text)
         self.assertIn(SESSION_RETENTION_NOTICE, skill_text)
         self.assertIn("*/30 * * * *", skill_text)
         self.assertIn("kmmbox_rpa.mjs", skill_text)

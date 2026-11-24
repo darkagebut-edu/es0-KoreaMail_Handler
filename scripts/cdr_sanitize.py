@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Stage 1 CDR (Part B): Content Disarm & Reconstruction + Spotlighting Sanitizer
-for korea-mail-handling (Python 3.13 stdlib only, zero external dependencies).
+for es0-KoreaMail_Handler (Python 3.13 stdlib only, zero external dependencies).
 
 Capabilities:
 1. Consumes either the browser-extracted visible AST JSON from scripts/read_mail_cdr.mjs
@@ -1400,7 +1400,7 @@ def format_envelope_for_stdout(result: dict[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Stage 1 CDR sanitizer & Spotlighting formatter for korea-mail-handling."
+        description="Stage 1 CDR sanitizer & Spotlighting formatter for es0-KoreaMail_Handler."
     )
     src_group = ap.add_mutually_exclusive_group(required=True)
     src_group.add_argument(

@@ -1,4 +1,4 @@
-// Session Lifecycle & Warm Tab Manager for korea-mail-handling v0.2.0
+// Session Lifecycle & Warm Tab Manager for es0-KoreaMail_Handler v0.2.2
 //
 // Core Responsibilities:
 // 1. Strict Space 0 / User-Space Protection: NEVER touches Space 0 or any space
@@ -14,9 +14,9 @@
 //    `status: "USER_LOGGED_OUT"`.
 //
 // CLI Usage (via ego-browser nodejs — remember process.env is NOT inherited):
-//   ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/session_manager.mjs?op=verify')"
-//   ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/session_manager.mjs?op=extend')"
-//   ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/session_manager.mjs?op=logout')"
+//   ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/es0-KoreaMail_Handler/scripts/session_manager.mjs?op=verify')"
+//   ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/es0-KoreaMail_Handler/scripts/session_manager.mjs?op=extend')"
+//   ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/es0-KoreaMail_Handler/scripts/session_manager.mjs?op=logout')"
 //   node ".../scripts/session_manager.mjs" --op read_state
 
 import fs from "node:fs/promises";
@@ -28,7 +28,7 @@ export const SESSION_RETENTION_NOTICE = "현재 코리아메일 로그인 세션
 export const SERVER_DISCONNECTED_REASON =
   "서버 측 최대 세션 시간 경과 등으로 세션이 종료된 것으로 추정됨";
 export const USER_LOGGED_OUT_REASON = "사용자의 명시적 로그아웃 지시에 따라 세션을 종료함";
-export const DEFAULT_AGENT_SPACE_NAME = "korea-mail-handling";
+export const DEFAULT_AGENT_SPACE_NAME = "es0-koreamail-handler";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_STATE_FILE = path.resolve(SCRIPT_DIR, "..", "session-state.json");
@@ -247,6 +247,8 @@ function isCustomSpaceScope(spaceName) {
   return (
     Boolean(trimmed) &&
     trimmed !== DEFAULT_AGENT_SPACE_NAME &&
+    trimmed !== "korea-mail-handling" &&
+    trimmed !== "es0-KoreaMail_Handler" &&
     trimmed !== "korea-mail-logout"
   );
 }
@@ -260,7 +262,12 @@ function isAgentKoreaMailSpace(entry, targetSpaceName = DEFAULT_AGENT_SPACE_NAME
     const scope = String(targetSpaceName).trim();
     return name === scope || name.startsWith(`${scope}-`);
   }
-  return name === DEFAULT_AGENT_SPACE_NAME || name.startsWith("korea-mail");
+  return (
+    name === DEFAULT_AGENT_SPACE_NAME ||
+    name === "es0-KoreaMail_Handler" ||
+    name.startsWith("es0-koreamail") ||
+    name.startsWith("korea-mail")
+  );
 }
 
 export async function attachToExistingSpaceEntry(entry) {

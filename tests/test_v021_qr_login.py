@@ -761,7 +761,9 @@ class TestQrLoginUnitAndMockSimulator(unittest.TestCase):
 
     def test_skill_md_v021_qr_auto_watch_contracts(self) -> None:
         skill_text = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn('version: "0.2.1"', skill_text)
+        self.assertIn("name: es0-koreamail-handler", skill_text)
+        self.assertIn('version: "0.2.2"', skill_text)
+        self.assertIn("es0-KoreaMail_Handler/scripts/", skill_text)
         self.assertIn("scripts/qr_login.mjs", skill_text)
         self.assertIn("?op=open", skill_text)
         self.assertIn("?op=watch", skill_text)

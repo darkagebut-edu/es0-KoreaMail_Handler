@@ -15,7 +15,7 @@
 // 5. Never touches user-owned Space 0.
 //
 // Usage via ego-browser nodejs (remember process.env is NOT inherited):
-//   ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/send_approved_spec.mjs?spec=C:/.../spec.json&hash=<64hex>&spaceId=7')"
+//   ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/es0-KoreaMail_Handler/scripts/send_approved_spec.mjs?spec=C:/.../spec.json&hash=<64hex>&spaceId=7')"
 // Safe non-sending modes:
 //   Add &dryRun=1        -> verifies hashes + fills compose + checks DOM invariants WITHOUT saving or sending
 //   Add &saveDraftOnly=1 -> verifies hashes + fills compose + clicks 임시저장 (never clicks 보내기)

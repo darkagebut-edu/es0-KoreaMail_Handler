@@ -820,7 +820,7 @@ class TestStage2SendGate(unittest.TestCase):
               const origLog = console.log;
               console.log = (s) => logs.push(s);
               try {{
-                await import(`${{baseUri}}?id=darkagebut&run=${{scenario.name}}`);
+                await import(`${{baseUri}}?id=testuser&run=${{scenario.name}}`);
               }} finally {{
                 console.log = origLog;
               }}

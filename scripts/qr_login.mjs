@@ -1,6 +1,6 @@
 // Path B Non-Blocking Mobile Civil Servant ID (`모바일 공무원증`) QR Login Script
 // for 공직자통합메일 (`https://mail.korea.kr` -> `https://kmmbox.korea.kr/mail/mainframe`)
-// — korea-mail-handling v0.2.1
+// — es0-KoreaMail_Handler v0.2.1
 //
 // Live Operational Guarantees:
 // 1. Selector Accuracy (`li.no3 a`): Never uses `text=모바일 공무원증` (which matches 4
@@ -23,10 +23,10 @@
 //    structured `status: "USER_TAKEOVER"` without crashing or overriding user control.
 //
 // CLI Usage (via ego-browser nodejs — process.env is NOT inherited):
-//   Step 1: ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/qr_login.mjs?op=open&qrOut=C:/.../korea-mail-qr.png')"
-//   Step 2: ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/qr_login.mjs?op=watch&spaceId=81&timeoutMs=110000')"
-//   Refresh: ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/qr_login.mjs?op=refresh&spaceId=81&qrOut=C:/.../korea-mail-qr.png')"
-//   Cancel:  ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/qr_login.mjs?op=cancel&spaceId=81')"
+//   Step 1: ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/es0-KoreaMail_Handler/scripts/qr_login.mjs?op=open&qrOut=C:/.../korea-mail-qr.png')"
+//   Step 2: ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/es0-KoreaMail_Handler/scripts/qr_login.mjs?op=watch&spaceId=81&timeoutMs=110000')"
+//   Refresh: ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/es0-KoreaMail_Handler/scripts/qr_login.mjs?op=refresh&spaceId=81&qrOut=C:/.../korea-mail-qr.png')"
+//   Cancel:  ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/es0-KoreaMail_Handler/scripts/qr_login.mjs?op=cancel&spaceId=81')"
 
 import fs from "node:fs/promises";
 import path from "node:path";

@@ -20,26 +20,26 @@ All XHR endpoints, form-urlencoded array rules, and ExtJS 3 DOM selectors below 
 
 ```powershell
 # Read persisted state offline (no browser call)
-node "C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/session_manager.mjs" --op read_state
+node "C:/Users/<user>/.gemini/config/skills/es0-KoreaMail_Handler/scripts/session_manager.mjs" --op read_state
 
 # Verify or resume Warm Tab (~33ms if warm)
-ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/session_manager.mjs?op=verify')"
+ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/es0-KoreaMail_Handler/scripts/session_manager.mjs?op=verify')"
 
 # Path B Step 1: Open QR modal via li.no3 a, suppress window.alert, save #authQrImg (leaves space open)
-ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/qr_login.mjs?op=open&qrOut=<ARTIFACT_DIR>/korea-mail-qr.png')"
+ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/es0-KoreaMail_Handler/scripts/qr_login.mjs?op=open&qrOut=<ARTIFACT_DIR>/korea-mail-qr.png')"
 
 # Path B Step 2: Immediately auto-watch window.qrCodeLogin() every 2000ms -> kmmbox redirect -> ACTIVE Warm Tab
-ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/qr_login.mjs?op=watch&spaceId=<SPACE_ID>&timeoutMs=110000')"
+ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/es0-KoreaMail_Handler/scripts/qr_login.mjs?op=watch&spaceId=<SPACE_ID>&timeoutMs=110000')"
 
 # Path B Refresh / Cancel on QR_TIMEOUT
-ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/qr_login.mjs?op=refresh&spaceId=<SPACE_ID>&qrOut=<ARTIFACT_DIR>/korea-mail-qr.png')"
-ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/qr_login.mjs?op=cancel&spaceId=<SPACE_ID>')"
+ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/es0-KoreaMail_Handler/scripts/qr_login.mjs?op=refresh&spaceId=<SPACE_ID>&qrOut=<ARTIFACT_DIR>/korea-mail-qr.png')"
+ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/es0-KoreaMail_Handler/scripts/qr_login.mjs?op=cancel&spaceId=<SPACE_ID>')"
 
 # 30-minute Keep-Alive (POST /loginextend.json, retains Warm Tab)
-ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/keepalive.mjs')"
+ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/es0-KoreaMail_Handler/scripts/keepalive.mjs')"
 
 # Explicit logout ONLY when instructed by user (GET /logout + finish({ keep: [] }))
-ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/session_manager.mjs?op=logout')"
+ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/es0-KoreaMail_Handler/scripts/session_manager.mjs?op=logout')"
 ```
 
 > **Critical `ego-browser` Invariant:** `ego-browser nodejs` allows **at most one** `task.finish(...)` call per process invocation, and does **not** inherit `process.env`. Pass parameters via ESM URL query params and UTF-8 JSON `argsFile`.
@@ -55,7 +55,7 @@ All `kmmbox.korea.kr` `*.json` endpoints require `POST` with `Content-Type: appl
 1. Write `<ARTIFACT_DIR>/scratch/korea-mail/rpa-args.json` in UTF-8 using the file tool.
 2. Execute:
    ```powershell
-   ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/kmmbox_rpa.mjs?op=<OP>&argsFile=<ARTIFACT_DIR>/scratch/korea-mail/rpa-args.json&deleteArgsFile=1')"
+   ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/es0-KoreaMail_Handler/scripts/kmmbox_rpa.mjs?op=<OP>&argsFile=<ARTIFACT_DIR>/scratch/korea-mail/rpa-args.json&deleteArgsFile=1')"
    ```
 
 ### 2.1 Mail & Folder Operations
@@ -93,10 +93,10 @@ All `kmmbox.korea.kr` `*.json` endpoints require `POST` with `Content-Type: appl
 
 ```powershell
 # Step 1A: Browser computed-style visibility & contrast filter (retains Warm Tab p1)
-ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/read_mail_cdr.mjs?row=0&out=<ARTIFACT_DIR>/scratch/korea-mail/raw-mail.json')"
+ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/es0-KoreaMail_Handler/scripts/read_mail_cdr.mjs?row=0&out=<ARTIFACT_DIR>/scratch/korea-mail/raw-mail.json')"
 
 # Step 1B: Unicode CDR, Markdown table preservation, domain-only link sanitization & Spotlighting
-python "C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/cdr_sanitize.py" --input "<ARTIFACT_DIR>/scratch/korea-mail/raw-mail.json" --delete-input
+python "C:/Users/<user>/.gemini/config/skills/es0-KoreaMail_Handler/scripts/cdr_sanitize.py" --input "<ARTIFACT_DIR>/scratch/korea-mail/raw-mail.json" --delete-input
 ```
 
 - Returns `error_code: "MAIL_ROW_OUT_OF_RANGE"` if `row` exceeds visible rows in `.x-grid3-col-subject`.
@@ -128,18 +128,18 @@ Write `<ARTIFACT_DIR>/scratch/korea-mail/draft-input.json`:
 ```
 
 ```powershell
-python "C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/prepare_send_spec.py" --input-json "<ARTIFACT_DIR>/scratch/korea-mail/draft-input.json" --out "<ARTIFACT_DIR>/scratch/korea-mail/send-spec.json"
+python "C:/Users/<user>/.gemini/config/skills/es0-KoreaMail_Handler/scripts/prepare_send_spec.py" --input-json "<ARTIFACT_DIR>/scratch/korea-mail/draft-input.json" --out "<ARTIFACT_DIR>/scratch/korea-mail/send-spec.json"
 ```
 
 ### Step 4B: Execute Draft Save vs Approved Send (`scripts/send_approved_spec.mjs`)
 
 - **Fast-Path #3 (`임시저장` only — never sends):**
   ```powershell
-  ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/send_approved_spec.mjs?spec=<ARTIFACT_DIR>/scratch/korea-mail/send-spec.json&hash=<64hex_spec_sha256>&saveDraftOnly=1')"
+  ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/es0-KoreaMail_Handler/scripts/send_approved_spec.mjs?spec=<ARTIFACT_DIR>/scratch/korea-mail/send-spec.json&hash=<64hex_spec_sha256>&saveDraftOnly=1')"
   ```
 - **Safety Gate #4 (Live Send — ONLY after presenting summary & receiving explicit user approval):**
   ```powershell
-  ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/send_approved_spec.mjs?spec=<ARTIFACT_DIR>/scratch/korea-mail/send-spec.json&hash=<64hex_spec_sha256>')"
+  ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/es0-KoreaMail_Handler/scripts/send_approved_spec.mjs?spec=<ARTIFACT_DIR>/scratch/korea-mail/send-spec.json&hash=<64hex_spec_sha256>')"
   ```
 
 Both modes automatically update `session-state.json` (`status: "ACTIVE"`) and retain the Warm Tab (`finish({ keep: ["p1"] })`).

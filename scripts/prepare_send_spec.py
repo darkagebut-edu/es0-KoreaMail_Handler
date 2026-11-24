@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Stage 2 CaMeL/FIDES Deterministic Send Gate (Part A): Spec Builder & Hasher
-for korea-mail-handling (Python 3.13 stdlib only, zero external dependencies).
+for es0-KoreaMail_Handler (Python 3.13 stdlib only, zero external dependencies).
 
 Validates recipients, subject, plain-text body, and attachment files (including
 kmmbox.korea.kr's 200-char subject limit, .kp domain block, 1-char local-part rule,
@@ -439,7 +439,7 @@ def format_approval_preview(spec: dict[str, Any], out_path: pathlib.Path) -> str
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Prepare & hash a deterministic outbound email JSON spec for korea-mail-handling."
+        description="Prepare & hash a deterministic outbound email JSON spec for es0-KoreaMail_Handler."
     )
     ap.add_argument(
         "--input-json",

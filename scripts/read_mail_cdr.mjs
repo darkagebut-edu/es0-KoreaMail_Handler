@@ -10,7 +10,7 @@
 // Writes raw visible AST JSON to ?out=<absolute_path> for scripts/cdr_sanitize.py.
 //
 // Usage (via ego-browser nodejs — remember process.env is NOT inherited):
-//   ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/read_mail_cdr.mjs?spaceId=7&row=0&out=C:/.../raw-mail.json')"
+//   ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/es0-KoreaMail_Handler/scripts/read_mail_cdr.mjs?spaceId=7&row=0&out=C:/.../raw-mail.json')"
 
 import fs from "node:fs/promises";
 import path from "node:path";

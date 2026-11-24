@@ -1,5 +1,5 @@
 // System 1 Mechanical RPA Dispatcher + System 2 Structured Escalation Engine
-// for 공직자통합메일 (kmmbox.korea.kr) — korea-mail-handling v0.2.0
+// for 공직자통합메일 (kmmbox.korea.kr) — es0-KoreaMail_Handler v0.2.0
 //
 // Supported Operations (`?op=<name>` and/or `?argsFile=<absolute_utf8_json_path>`):
 //   Mail & Folders:
@@ -20,7 +20,7 @@
 //     - delete_group                (Safety Gate: requires approved=true; pre-checks GROUP_NOT_EMPTY)
 //
 // Usage (via ego-browser nodejs — remember process.env is NOT inherited):
-//   ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/kmmbox_rpa.mjs?op=list_mails&argsFile=C:/.../args.json')"
+//   ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/es0-KoreaMail_Handler/scripts/kmmbox_rpa.mjs?op=list_mails&argsFile=C:/.../args.json')"
 
 import fs from "node:fs/promises";
 import path from "node:path";

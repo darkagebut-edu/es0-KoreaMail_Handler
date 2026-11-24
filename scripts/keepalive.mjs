@@ -1,7 +1,7 @@
-// Standalone 30-Minute Keep-Alive script for 공직자통합메일 (korea-mail-handling v0.2.0)
+// Standalone 30-Minute Keep-Alive script for 공직자통합메일 (es0-KoreaMail_Handler v0.2.0)
 //
 // Run via:
-//   ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/keepalive.mjs')"
+//   ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/es0-KoreaMail_Handler/scripts/keepalive.mjs')"
 //
 // Behavior in v0.2.0:
 // 1. Safe for Space 0: never touches Space 0 or user-created spaces.
