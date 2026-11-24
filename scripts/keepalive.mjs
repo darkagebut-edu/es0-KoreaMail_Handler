@@ -13,7 +13,7 @@ async function dismissDialogIfPresent(page) {
       return msg;
     }
   } catch (err) {
-    if (err?.code === "EGO_PAGE_DIALOG_OPENED") {
+    if (err?.code === "EGO_PAGE_DIALOG_OPENED" || err?.name === "PageDialogOpenedError") {
       await page.acceptDialog();
       await page.waitForTimeout(800);
       return err.dialog?.message || "dialog";

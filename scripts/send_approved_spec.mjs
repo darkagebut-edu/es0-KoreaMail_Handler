@@ -6,10 +6,12 @@
 //    printed by scripts/prepare_send_spec.py.
 // 2. Re-computes canonical spec_sha256 AND every attachment file's SHA-256 on disk
 //    (blocking TOCTOU tampering of recipients, subject, body, or attached files).
-// 3. Inserts body_plain ONLY after strict HTML escaping — never raw HTML.
-// 4. Clears any pre-existing recipient chips (e.g. spoofed Reply-To/Cc in replyall)
-//    and verifies committed input[name="to"|"cc"|"bcc"] DOM chips match the spec
-//    before clicking save or send.
+// 3. Inserts body_plain ONLY after strict HTML escaping with a per-run random
+//    marker nonce — never raw HTML, and never hijacked by quoted mail attributes.
+// 4. Clears any pre-existing recipient chips (e.g. spoofed Reply-To/Cc in replyall),
+//    enforces forwarded-attachment approval policy, handles kmmbox ExtJS modals
+//    (#popup-dongbo, #popup-closedoc, #popup-secure), and verifies committed DOM
+//    invariants before saving or sending.
 // 5. Never touches user-owned Space 0.
 //
 // Usage via ego-browser nodejs (remember process.env is NOT inherited):
@@ -25,10 +27,13 @@ import path from "node:path";
 
 const EXPECTED_SCHEMA = "korea-mail-send-spec/0.1.0";
 const VALID_ACTIONS = new Set(["compose", "reply", "replyall", "forward"]);
+const MAX_SUBJECT_LENGTH = 200;
+const CLOSED_DOC_EXT_RE = /\.(?:doc|xls|hwp|ppt|egg)$/i;
 const EMAIL_RE =
   /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 const TAINT_MARKER_RE =
-  /(?:<<<\s*(?:END_)?UNTRUSTED_MAIL_BODY_|UNTRUSTED_MAIL_BODY_[0-9a-f]{8,})/i;
+  /(?:<<<\s*(?:END_)?UNTRUSTED_MAIL_BODY_|UNTRUSTED_MAIL_BODY_[0-9a-f]{8,}|===\s*MAIL METADATA \(CDR-SANITIZED|===\s*SPOTLIGHTING BOUNDARY)/i;
+const DATAMARK_BLOCK_RE = /(?:^|\n)\^ [^\n]+\n\^(?: [^\n]*)?(?:\n|$)/;
 
 function parseInputs() {
   const urlParams = new URL(import.meta.url).searchParams;
@@ -43,7 +48,9 @@ function parseInputs() {
   const specPath = (urlParams.get("spec") || getArg("--spec") || "").trim();
   const expectedHash = (urlParams.get("hash") || getArg("--hash") || "").trim().toLowerCase();
   const spaceIdRaw = urlParams.get("spaceId") ?? getArg("--space-id");
-  const dryRun = urlParams.get("dryRun") === "1" || urlParams.get("mode") === "dry-run" || hasFlag("--dry-run");
+  const fixtureUrl = (urlParams.get("fixtureUrl") || getArg("--fixture-url") || "").trim();
+  const dryRun =
+    urlParams.get("dryRun") === "1" || urlParams.get("mode") === "dry-run" || hasFlag("--dry-run");
   const saveDraftOnly =
     urlParams.get("saveDraftOnly") === "1" ||
     urlParams.get("mode") === "save-draft" ||
@@ -54,7 +61,20 @@ function parseInputs() {
     hasFlag("--verify-only");
   const keepOpen = urlParams.get("keepOpen") === "1" || hasFlag("--keep-open");
 
-  return { specPath, expectedHash, spaceIdRaw, dryRun, saveDraftOnly, verifyOnly, keepOpen };
+  if (fixtureUrl && !fixtureUrl.startsWith("file:///")) {
+    throw new Error("SPEC_ARG_ERROR: fixtureUrl must be a local file:/// URL when provided.");
+  }
+
+  return {
+    specPath,
+    expectedHash,
+    spaceIdRaw,
+    fixtureUrl,
+    dryRun,
+    saveDraftOnly,
+    verifyOnly,
+    keepOpen,
+  };
 }
 
 export function canonicalJson(val) {
@@ -82,7 +102,7 @@ async function sha256File(filePath) {
   return { sizeBytes: st.size, sha256: hex };
 }
 
-function assertCleanString(fieldName, val, { allowNewlines = false } = {}) {
+function assertCleanString(fieldName, val, { allowNewlines = false, checkDatamarks = false } = {}) {
   if (typeof val !== "string") {
     throw new Error(`SPEC_SCHEMA_ERROR: '${fieldName}' must be a string.`);
   }
@@ -91,7 +111,12 @@ function assertCleanString(fieldName, val, { allowNewlines = false } = {}) {
       `TAINT_BOUNDARY_VIOLATION: '${fieldName}' contains Spotlighting UNTRUSTED_MAIL_BODY marker.`
     );
   }
-  if (!allowNewlines && (/[\r\n\0]/.test(val))) {
+  if (checkDatamarks && DATAMARK_BLOCK_RE.test(val)) {
+    throw new Error(
+      `TAINT_BOUNDARY_VIOLATION: '${fieldName}' contains multi-line '^ ' Spotlighting datamarks.`
+    );
+  }
+  if (!allowNewlines && /[\r\n\0]/.test(val)) {
     throw new Error(`SPEC_SCHEMA_ERROR: '${fieldName}' contains forbidden CR/LF/NUL characters.`);
   }
 }
@@ -155,6 +180,11 @@ export async function verifySpecAndAttachmentsOnDisk(specPath, expectedHash) {
   if (!VALID_ACTIONS.has(spec.action)) {
     throw new Error(`SPEC_SCHEMA_ERROR: Invalid action '${spec.action}'.`);
   }
+  if (spec.allow_forwarded_attachments === true && spec.action !== "forward") {
+    throw new Error(
+      "SPEC_SCHEMA_ERROR: allow_forwarded_attachments can only be true when action is 'forward'."
+    );
+  }
   if (spec.action === "compose") {
     if (spec.reply_row_index !== null && spec.reply_row_index !== undefined) {
       throw new Error("SPEC_SCHEMA_ERROR: reply_row_index must be null for compose.");
@@ -174,6 +204,17 @@ export async function verifySpecAndAttachmentsOnDisk(specPath, expectedHash) {
       if (!EMAIL_RE.test(addr)) {
         throw new Error(`SPEC_SCHEMA_ERROR: Invalid recipient address in '${listName}': '${addr}'.`);
       }
+      const [localPart, domainPart] = addr.split("@");
+      if (localPart.length === 1 && !/^[A-Za-z0-9]$/.test(localPart)) {
+        throw new Error(
+          `SPEC_SCHEMA_ERROR: Single-character local-part must be alphanumeric in '${addr}'.`
+        );
+      }
+      if (domainPart.toLowerCase() === "kp" || domainPart.toLowerCase().endsWith(".kp")) {
+        throw new Error(
+          `SPEC_SCHEMA_ERROR: Blocked recipient domain (.kp prohibited by kmmbox): '${addr}'.`
+        );
+      }
     }
   }
   if (spec.to.length === 0) {
@@ -184,7 +225,12 @@ export async function verifySpecAndAttachmentsOnDisk(specPath, expectedHash) {
   if (!spec.subject.trim()) {
     throw new Error("SPEC_SCHEMA_ERROR: 'subject' cannot be empty.");
   }
-  assertCleanString("body_plain", spec.body_plain, { allowNewlines: true });
+  if (spec.subject.trim().length > MAX_SUBJECT_LENGTH) {
+    throw new Error(
+      `SPEC_SCHEMA_ERROR: 'subject' exceeds kmmbox limit of ${MAX_SUBJECT_LENGTH} chars.`
+    );
+  }
+  assertCleanString("body_plain", spec.body_plain, { allowNewlines: true, checkDatamarks: true });
 
   if (!Array.isArray(spec.attachments)) {
     throw new Error("SPEC_SCHEMA_ERROR: 'attachments' must be an array.");
@@ -195,6 +241,11 @@ export async function verifySpecAndAttachmentsOnDisk(specPath, expectedHash) {
     }
     assertCleanString("attachment.path", att.path, { allowNewlines: false });
     assertCleanString("attachment.filename", att.filename, { allowNewlines: false });
+    if (CLOSED_DOC_EXT_RE.test(att.filename)) {
+      throw new Error(
+        `CLOSED_DOC_FORMAT_BLOCKED: '${att.filename}' uses a closed format (.hwp/.doc/.xls/.ppt/.egg) blocked by 공직자통합메일.`
+      );
+    }
     if (!/^[0-9a-f]{64}$/.test(String(att.sha256 || "").toLowerCase())) {
       throw new Error(`ATTACHMENT_INVALID: Missing/invalid sha256 for '${att.filename}'.`);
     }
@@ -221,7 +272,7 @@ export async function verifySpecAndAttachmentsOnDisk(specPath, expectedHash) {
   return spec;
 }
 
-export function escapePlainTextToSafeEditorHtml(plainText) {
+export function escapePlainTextToSafeEditorHtml(plainText, markerToken = "1") {
   const esc = (s) =>
     s
       .replace(/&/g, "&amp;")
@@ -229,41 +280,200 @@ export function escapePlainTextToSafeEditorHtml(plainText) {
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
+  const safeTok = String(markerToken || "1").replace(/[^0-9a-zA-Z_-]/g, "") || "1";
   const normalized = String(plainText ?? "")
     .replace(/\r\n/g, "\n")
     .replace(/\r/g, "\n");
   const lines = normalized.split("\n").map((line) => (line.length > 0 ? esc(line) : "<br>"));
-  return `<div data-cdi-approved-body="1">${lines.join("<br>")}</div>`;
+  return `<div data-cdi-approved-body="${safeTok}">${lines.join("<br>")}</div>`;
 }
 
-async function dismissDialogs(page, maxDialogs = 3) {
-  const msgs = [];
+async function dismissDialogs(page, maxDialogs = 4) {
+  const dialogs = [];
   for (let i = 0; i < maxDialogs; i++) {
     try {
       const info = await page.info();
       if (info?.dialog) {
-        msgs.push(info.dialog.message || "");
+        dialogs.push({
+          type: info.dialog.type || "dialog",
+          message: info.dialog.message || "",
+        });
         await page.acceptDialog();
-        await page.waitForTimeout(800);
+        await page.waitForTimeout(500);
         continue;
       }
     } catch (err) {
-      if (err?.code === "EGO_PAGE_DIALOG_OPENED") {
-        msgs.push(err.dialog?.message || "dialog");
+      if (err?.code === "EGO_PAGE_DIALOG_OPENED" || err?.name === "PageDialogOpenedError") {
+        dialogs.push({
+          type: err.dialog?.type || "dialog",
+          message: err.dialog?.message || "dialog",
+        });
         await page.acceptDialog();
-        await page.waitForTimeout(800);
+        await page.waitForTimeout(500);
         continue;
       }
       throw err;
     }
     break;
   }
-  return msgs;
+  return dialogs;
+}
+
+async function ensureMailListTabVisible(page) {
+  const needsSwitch = await page.evaluate(() => {
+    const listTab = document.getElementById("r3-tap-wrap__maillist");
+    const firstRow = document.querySelector(".x-grid3-row");
+    const replyBtn = document.querySelector("table#r3-list-btn-reply button");
+    if (!listTab) return false;
+    const isActive = listTab.classList.contains("x-tab-strip-active");
+    const refEl = replyBtn || firstRow;
+    const rect = refEl?.getBoundingClientRect();
+    const hidden = !rect || rect.width === 0 || rect.height === 0;
+    return !isActive || hidden;
+  });
+  if (needsSwitch) {
+    await page.click("#r3-tap-wrap__maillist", { label: "activate maillist tab" });
+    await page.waitForSelector(".x-grid3-row", { state: "visible", timeout: 8000 });
+    await page.waitForTimeout(250);
+  }
+}
+
+async function markExistingEditorStale(page) {
+  await page.evaluate(() => {
+    const ifr = document.querySelector("iframe#tx_canvas_wysiwyg");
+    if (ifr?.contentDocument) {
+      ifr.contentDocument.__cdiStaleEditor = true;
+    }
+  });
+}
+
+async function waitForFreshComposeEditor(page) {
+  await page.waitForSelector("textarea#toInput", { state: "visible", timeout: 10000 });
+  await page.waitForSelector("iframe#tx_canvas_wysiwyg", { state: "visible", timeout: 10000 });
+  try {
+    await page.waitForFunction(
+      () => {
+        const ifr = document.querySelector("iframe#tx_canvas_wysiwyg");
+        const doc = ifr?.contentDocument;
+        if (!doc || !doc.body || doc.__cdiStaleEditor) return false;
+        if (window.MailWritePanel && "htmlEditor" in window.MailWritePanel) {
+          return Boolean(window.MailWritePanel.htmlEditor);
+        }
+        return doc.readyState === "complete";
+      },
+      undefined,
+      { timeout: 6000 }
+    );
+  } catch {
+    await page.waitForTimeout(600);
+  }
+  await page.waitForTimeout(300);
+}
+
+async function handlePostSubmitModalsAndVerify(page, { isSaveDraft }) {
+  const allDialogs = [];
+  await page.waitForTimeout(350);
+  allDialogs.push(...(await dismissDialogs(page)));
+
+  // 1. Handle #popup-dongbo ('동보발송 주의 안내' shown when total recipients > 1)
+  const hasDongbo = await page.evaluate(() => {
+    const el = document.getElementById("popup-dongbo");
+    if (!el) return false;
+    const cs = getComputedStyle(el);
+    return cs.display !== "none" && cs.visibility !== "hidden";
+  });
+  if (hasDongbo) {
+    const targetBtnLabel = isSaveDraft ? "동보저장" : "동보발송";
+    await page.click(`#popup-dongbo button:has-text("${targetBtnLabel}")`, {
+      label: `confirm ${targetBtnLabel} in popup-dongbo`,
+    });
+    await page.waitForTimeout(400);
+    allDialogs.push(...(await dismissDialogs(page)));
+  }
+
+  await page.waitForTimeout(1400);
+  allDialogs.push(...(await dismissDialogs(page)));
+
+  // 2. Detect blocking ExtJS modals (#popup-closedoc, #popup-secure, R3.Msg error dialogs)
+  const modalStatus = await page.evaluate(() => {
+    const isVis = (el) => {
+      if (!el) return false;
+      const cs = getComputedStyle(el);
+      const r = el.getBoundingClientRect();
+      return cs.display !== "none" && cs.visibility !== "hidden" && r.width > 0 && r.height > 0;
+    };
+    const closedoc = document.getElementById("popup-closedoc");
+    if (isVis(closedoc)) {
+      return {
+        blocked: "CLOSED_DOC",
+        text: (closedoc.innerText || "").replace(/\s+/g, " ").trim(),
+      };
+    }
+    const secure = document.getElementById("popup-secure");
+    if (isVis(secure)) {
+      return {
+        blocked: "PII_WARNING",
+        text: (secure.innerText || "").replace(/\s+/g, " ").trim(),
+      };
+    }
+    const dongboStill = document.getElementById("popup-dongbo");
+    if (isVis(dongboStill)) {
+      return {
+        blocked: "DONGBO_UNRESOLVED",
+        text: (dongboStill.innerText || "").replace(/\s+/g, " ").trim(),
+      };
+    }
+    const errDlg = document.querySelector(".x-window-dlg");
+    if (isVis(errDlg)) {
+      return {
+        blocked: "EXT_MSG_DIALOG",
+        text: (errDlg.innerText || "").replace(/\s+/g, " ").trim(),
+      };
+    }
+    const draftSavedModal = document.getElementById("draft-save-form");
+    return {
+      blocked: null,
+      draftSavedModalVisible: isVis(draftSavedModal),
+    };
+  });
+
+  if (modalStatus.blocked === "CLOSED_DOC") {
+    throw new Error(`SEND_BLOCKED_CLOSED_DOC: ${modalStatus.text}`);
+  }
+  if (modalStatus.blocked === "PII_WARNING") {
+    throw new Error(
+      `SEND_BLOCKED_PII_CONFIRM_REQUIRED: kmmbox detected potential Resident Registration Number PII in body ('${modalStatus.text}'). Mask PII (****) and re-prepare spec.`
+    );
+  }
+  if (modalStatus.blocked) {
+    throw new Error(`SEND_BLOCKED_MODAL (${modalStatus.blocked}): ${modalStatus.text}`);
+  }
+
+  // 3. Check if any native alert reported a validation/server failure
+  for (const d of allDialogs) {
+    const msg = d.message || "";
+    if (
+      d.type === "alert" &&
+      /(유효하지 않는 주소|불가능|실패|초과|입력하세요|입력가능합니다)/.test(msg)
+    ) {
+      throw new Error(`SEND_VALIDATION_ALERT: ${msg}`);
+    }
+  }
+
+  return allDialogs.map((d) => d.message);
 }
 
 async function executeMain() {
-  const { specPath, expectedHash, spaceIdRaw, dryRun, saveDraftOnly, verifyOnly, keepOpen } =
-    parseInputs();
+  const {
+    specPath,
+    expectedHash,
+    spaceIdRaw,
+    fixtureUrl,
+    dryRun,
+    saveDraftOnly,
+    verifyOnly,
+    keepOpen,
+  } = parseInputs();
 
   // Gate 1: Full offline cryptographic & schema verification before touching any browser
   const spec = await verifySpecAndAttachmentsOnDisk(specPath, expectedHash);
@@ -279,6 +489,7 @@ async function executeMain() {
         bcc: spec.bcc,
         subject: spec.subject,
         attachmentCount: spec.attachments.length,
+        allowForwardedAttachments: Boolean(spec.allow_forwarded_attachments),
       })
     );
     return;
@@ -302,7 +513,7 @@ async function executeMain() {
   }
 
   let task;
-  let createdEphemeralDryRunSpace = false;
+  let createdEphemeralSpace = false;
 
   if (requestedSpaceId !== null) {
     const spaces = await listTaskSpaces();
@@ -316,9 +527,12 @@ async function executeMain() {
       );
     }
     task = await taskSpace(requestedSpaceId);
+  } else if (fixtureUrl) {
+    task = await taskSpace("korea-mail-send-fixture");
+    createdEphemeralSpace = true;
   } else if (dryRun) {
     task = await taskSpace("korea-mail-send-dryrun");
-    createdEphemeralDryRunSpace = true;
+    createdEphemeralSpace = true;
   } else {
     task = await taskSpace("korea-mail-handling");
   }
@@ -331,37 +545,49 @@ async function executeMain() {
   const page = pages[0] ?? task.page("p1");
 
   try {
-    const curUrl = await page.url();
-    if (!curUrl.startsWith("https://kmmbox.korea.kr/mail/")) {
-      await page.goto("https://kmmbox.korea.kr/mail/mainframe", { timeout: 20000 });
-      await page.waitForTimeout(1500);
-    }
-    const initDialogs = await dismissDialogs(page);
-    const activeUrl = await page.url();
-    const isLoggedIn =
-      initDialogs.length === 0 &&
-      activeUrl.startsWith("https://kmmbox.korea.kr/mail/") &&
-      !activeUrl.includes("login");
+    if (fixtureUrl) {
+      const curUrl = await page.url();
+      if (curUrl !== fixtureUrl) {
+        await page.goto(fixtureUrl, { timeout: 15000 });
+        await page.waitForLoadState();
+        await page.waitForTimeout(300);
+      }
+    } else {
+      const curUrl = await page.url();
+      if (!curUrl.startsWith("https://kmmbox.korea.kr/mail/")) {
+        await page.goto("https://kmmbox.korea.kr/mail/mainframe", { timeout: 20000 });
+        await page.waitForTimeout(1500);
+      }
+      const initDialogs = await dismissDialogs(page);
+      const activeUrl = await page.url();
+      const isLoggedIn =
+        initDialogs.length === 0 &&
+        activeUrl.startsWith("https://kmmbox.korea.kr/mail/") &&
+        !activeUrl.includes("login");
 
-    if (!isLoggedIn) {
-      console.log(
-        JSON.stringify({
-          status: "SESSION_EXPIRED",
-          taskSpaceId: task.spaceId,
-          url: activeUrl,
-          dialogMsgs: initDialogs,
-        })
-      );
-      return;
+      if (!isLoggedIn) {
+        console.log(
+          JSON.stringify({
+            status: "SESSION_EXPIRED",
+            taskSpaceId: task.spaceId,
+            url: activeUrl,
+            dialogMsgs: initDialogs.map((d) => d.message),
+          })
+        );
+        return;
+      }
     }
 
     // Open compose / reply / replyall / forward
     if (spec.action === "compose") {
+      await markExistingEditorStale(page);
       await page.click(".x-btn-r3-mailwrite button", { label: "open compose tab" });
-      await page.waitForTimeout(500);
-      // Dismiss native confirm("작성중인 메일이 있습니다...") if a previous compose tab was open
+      await page.waitForTimeout(400);
+      // Dismiss native confirm("메일쓰기 탭을 닫으시겠습니까?...") if a previous compose tab was open
       await dismissDialogs(page);
     } else {
+      await ensureMailListTabVisible(page);
+
       const rowIdx = spec.reply_row_index;
       // Uncheck any previously selected rows so only the exact approved row is acted upon
       const prevSelectedIndices = await page.evaluate(() => {
@@ -408,6 +634,7 @@ async function executeMain() {
         });
       }
 
+      await markExistingEditorStale(page);
       const btnSelectorMap = {
         reply: "table#r3-list-btn-reply button",
         replyall: "table#r3-list-btn-replyall button",
@@ -416,13 +643,18 @@ async function executeMain() {
       await page.click(btnSelectorMap[spec.action], {
         label: `open ${spec.action} editor`,
       });
-      await page.waitForTimeout(500);
+      await page.waitForTimeout(400);
       await dismissDialogs(page);
     }
 
-    await page.waitForSelector("textarea#toInput", { state: "visible", timeout: 10000 });
-    await page.waitForSelector("iframe#tx_canvas_wysiwyg", { state: "visible", timeout: 10000 });
-    await page.waitForTimeout(600);
+    await waitForFreshComposeEditor(page);
+
+    if (dryRun) {
+      // Prevent kmmbox background auto-save timer from saving a draft if keepOpen=1
+      await page.evaluate(() => {
+        if (window.tpid) clearInterval(window.tpid);
+      });
+    }
 
     // Clear any pre-existing unapproved recipient chips (defends against spoofed Reply-To/Cc in reply/replyall)
     await page.evaluate(() => {
@@ -440,44 +672,89 @@ async function executeMain() {
     });
     await page.waitForTimeout(200);
 
-    // Commit exact approved recipients via focus -> fill -> blur
-    await page.click("textarea#toInput", { label: "focus To input" });
-    await page.fill("textarea#toInput", spec.to.join(", "));
-    await page.click("input#subject", { label: "commit To recipient chips" });
-    await page.waitForTimeout(250);
-
-    if (spec.cc.length > 0) {
-      await page.click("textarea#ccInput", { label: "focus Cc input" });
-      await page.fill("textarea#ccInput", spec.cc.join(", "));
-      await page.click("input#subject", { label: "commit Cc recipient chips" });
+    // Commit exact approved recipients via focus -> fill -> dismiss autocomplete -> blur
+    const commitRecipients = async (taSelector, list, fieldLabel) => {
+      if (list.length === 0) return;
+      await page.click(taSelector, { label: `focus ${fieldLabel} input` });
+      await page.fill(taSelector, list.join(", "));
+      try {
+        await page.press(taSelector, "Escape");
+      } catch {}
+      await page.click("input#subject", { label: `commit ${fieldLabel} recipient chips` });
       await page.waitForTimeout(250);
-    }
+    };
 
-    if (spec.bcc.length > 0) {
-      await page.click("textarea#bccInput", { label: "focus Bcc input" });
-      await page.fill("textarea#bccInput", spec.bcc.join(", "));
-      await page.click("input#subject", { label: "commit Bcc recipient chips" });
-      await page.waitForTimeout(250);
-    }
+    await commitRecipients("textarea#toInput", spec.to, "To");
+    await commitRecipients("textarea#ccInput", spec.cc, "Cc");
+    await commitRecipients("textarea#bccInput", spec.bcc, "Bcc");
 
     await page.fill("input#subject", spec.subject);
 
-    // Safely HTML-escape plain-text body into DaumEditor WYSIWYG iframe (NEVER raw HTML!)
-    const safeBodyHtml = escapePlainTextToSafeEditorHtml(spec.body_plain);
-    await page.evaluate((injectedHtml) => {
-      const iframe = document.querySelector("iframe#tx_canvas_wysiwyg");
-      const body = iframe?.contentDocument?.body;
-      if (!body) {
-        throw new Error("tx_canvas_wysiwyg contentDocument.body not ready");
+    // Safely HTML-escape plain-text body into DaumEditor WYSIWYG iframe using a random per-run marker
+    const bodyMarker = crypto.randomBytes(8).toString("hex");
+    const safeBodyHtml = escapePlainTextToSafeEditorHtml(spec.body_plain, bodyMarker);
+    await page.evaluate(
+      ({ injectedHtml, action }) => {
+        const iframe = document.querySelector("iframe#tx_canvas_wysiwyg");
+        const body = iframe?.contentDocument?.body;
+        if (!body) {
+          throw new Error("tx_canvas_wysiwyg contentDocument.body not ready");
+        }
+        body.focus();
+        // Strip any pre-existing data-cdi-approved-body attributes (e.g. inside untrusted quoted reply/forward HTML!)
+        for (const el of Array.from(body.querySelectorAll("[data-cdi-approved-body]"))) {
+          el.removeAttribute("data-cdi-approved-body");
+        }
+        if (action === "compose") {
+          // Preserve only user's signature container if configured; wipe any dirty unapproved body remnants
+          const signEl = body.querySelector("#tx-sign, .tx-sign, #sign");
+          const signHtml = signEl ? signEl.outerHTML : "";
+          body.innerHTML = injectedHtml + signHtml;
+        } else {
+          // Prepend at very top of reply/forward body, never inside quoted content
+          body.insertAdjacentHTML("afterbegin", injectedHtml);
+        }
+      },
+      { injectedHtml: safeBodyHtml, action: spec.action }
+    );
+
+    // Inspect pre-existing attachments in compose store (carried-over forward attachments or leftover state)
+    const preAttachInfo = await page.evaluate(({ action }) => {
+      const store = window.MailWritePanel?.fileUpload?.grid?.store;
+      const getStoreFiles = () =>
+        store?.data?.items
+          ? Array.from(store.data.items)
+              .map((it) => String(it?.data?.fileName || "").trim())
+              .filter(Boolean)
+          : [];
+      let files = getStoreFiles();
+      if (action !== "forward" && files.length > 0 && typeof store?.removeAll === "function") {
+        store.removeAll();
+        files = getStoreFiles();
       }
-      body.focus();
-      const existingApproved = body.querySelector('div[data-cdi-approved-body="1"]');
-      if (existingApproved) {
-        existingApproved.outerHTML = injectedHtml;
-      } else {
-        body.innerHTML = injectedHtml + body.innerHTML;
+      return { hasStore: Boolean(store), files };
+    }, { action: spec.action });
+
+    const carriedOverAttachments = preAttachInfo.files;
+    if (carriedOverAttachments.length > 0) {
+      if (spec.action !== "forward") {
+        throw new Error(
+          `UNAPPROVED_PREEXISTING_ATTACHMENTS: Unexpected pre-loaded attachments in ${spec.action}: ${JSON.stringify(carriedOverAttachments)}`
+        );
       }
-    }, safeBodyHtml);
+      if (!spec.allow_forwarded_attachments) {
+        throw new Error(
+          `UNAPPROVED_FORWARDED_ATTACHMENTS: Forwarded mail carries over original attachment(s) ${JSON.stringify(carriedOverAttachments)}. Re-run prepare_send_spec.py with --allow-forwarded-attachments and obtain explicit user approval first.`
+        );
+      }
+      for (const fn of carriedOverAttachments) {
+        if (/\.(?:doc|xls|hwp|ppt|egg)$/i.test(fn)) {
+          throw new Error(
+            `CLOSED_DOC_FORMAT_BLOCKED: Forwarded original attachment '${fn}' uses a closed format (.hwp/.doc/.xls/.ppt/.egg) blocked by 공직자통합메일.`
+          );
+        }
+      }
+    }
 
     // Gate 1B: Re-verify spec & attachment SHA-256 immediately before attachment upload / send (TOCTOU defense)
     await verifySpecAndAttachmentsOnDisk(specPath, expectedHash);
@@ -494,7 +771,7 @@ async function executeMain() {
     }
 
     // Gate 2: DOM Read-Back Invariant Check
-    const domReadback = await page.evaluate(() => {
+    const domReadback = await page.evaluate((marker) => {
       const extractAddr = (raw) => {
         const s = String(raw || "").trim();
         const m = s.match(/<\s*([^<>\s]+)\s*>/);
@@ -506,7 +783,13 @@ async function executeMain() {
         );
       const subj = document.querySelector("input#subject")?.value ?? "";
       const ifrDoc = document.querySelector("iframe#tx_canvas_wysiwyg")?.contentDocument;
-      const bodyWrapper = ifrDoc?.querySelector('div[data-cdi-approved-body="1"]');
+      const bodyWrappers = ifrDoc
+        ? Array.from(ifrDoc.querySelectorAll(`div[data-cdi-approved-body="${marker}"]`))
+        : [];
+      const bodyWrapper = bodyWrappers.length === 1 ? bodyWrappers[0] : null;
+      const isTopFirstChild = Boolean(
+        bodyWrapper && ifrDoc?.body?.firstElementChild === bodyWrapper
+      );
       const hasScriptOrIframe = Boolean(
         bodyWrapper?.querySelector("script, iframe, object, embed, style, link")
       );
@@ -514,17 +797,26 @@ async function executeMain() {
         document.querySelector("table#attach button") &&
           document.querySelector('input[name="fileupload-form"]')
       );
+      const store = window.MailWritePanel?.fileUpload?.grid?.store;
+      const storeFiles = store?.data?.items
+        ? Array.from(store.data.items)
+            .map((it) => String(it?.data?.fileName || "").trim())
+            .filter(Boolean)
+        : null;
+
       return {
         to: readChips("to"),
         cc: readChips("cc"),
         bcc: readChips("bcc"),
         subject: subj,
         hasBodyWrapper: Boolean(bodyWrapper),
+        isTopFirstChild,
         bodyWrapperText: bodyWrapper?.innerText ?? "",
         hasScriptOrIframe,
         attachInputExists,
+        storeFiles,
       };
-    });
+    }, bodyMarker);
 
     const sameAddrList = (actual, expected) =>
       actual.length === expected.length &&
@@ -550,11 +842,28 @@ async function executeMain() {
         `DOM_INVARIANT_MISMATCH: Subject '${domReadback.subject}' != approved '${spec.subject}'`
       );
     }
-    if (!domReadback.hasBodyWrapper || domReadback.hasScriptOrIframe) {
-      throw new Error("DOM_INVARIANT_MISMATCH: Safe body container missing or contaminated.");
+    if (
+      !domReadback.hasBodyWrapper ||
+      !domReadback.isTopFirstChild ||
+      domReadback.hasScriptOrIframe
+    ) {
+      throw new Error(
+        "DOM_INVARIANT_MISMATCH: Safe body container missing, not first child, or contaminated."
+      );
     }
     if (spec.attachments.length > 0 && !domReadback.attachInputExists) {
       throw new Error("DOM_INVARIANT_MISMATCH: Compose attachment control not found.");
+    }
+    if (!dryRun && Array.isArray(domReadback.storeFiles)) {
+      const expectedFiles = [...carriedOverAttachments, ...spec.attachments.map((a) => a.filename)];
+      const sameFiles =
+        domReadback.storeFiles.length === expectedFiles.length &&
+        expectedFiles.every((fn) => domReadback.storeFiles.includes(fn));
+      if (!sameFiles) {
+        throw new Error(
+          `ATTACHMENT_DOM_MISMATCH: Compose attachment store ${JSON.stringify(domReadback.storeFiles)} != approved ${JSON.stringify(expectedFiles)}`
+        );
+      }
     }
 
     if (dryRun) {
@@ -571,6 +880,7 @@ async function executeMain() {
             subject: domReadback.subject,
             bodyPreviewLength: domReadback.bodyWrapperText.length,
             attachControlReady: domReadback.attachInputExists,
+            carriedOverAttachments,
           },
           sent: false,
           savedDraft: false,
@@ -581,14 +891,14 @@ async function executeMain() {
 
     if (saveDraftOnly) {
       await page.click("table#save button", { label: "save approved draft" });
-      await page.waitForTimeout(1500);
-      const saveDialogs = await dismissDialogs(page);
+      const saveDialogs = await handlePostSubmitModalsAndVerify(page, { isSaveDraft: true });
       console.log(
         JSON.stringify({
           status: "DRAFT_SAVED",
           taskSpaceId: task.spaceId,
           spec_sha256: spec.spec_sha256,
           action: spec.action,
+          carriedOverAttachments,
           dialogMsgs: saveDialogs,
           sent: false,
           savedDraft: true,
@@ -599,8 +909,7 @@ async function executeMain() {
 
     // Final send click (ONLY reached when dryRun=false && saveDraftOnly=false && all gates passed)
     await page.click("table#send button", { label: "send approved email" });
-    await page.waitForTimeout(2200);
-    const sendDialogs = await dismissDialogs(page);
+    const sendDialogs = await handlePostSubmitModalsAndVerify(page, { isSaveDraft: false });
 
     console.log(
       JSON.stringify({
@@ -613,12 +922,13 @@ async function executeMain() {
         bcc: spec.bcc,
         subject: spec.subject,
         attachmentCount: spec.attachments.length,
+        carriedOverAttachments,
         dialogMsgs: sendDialogs,
         sent: true,
       })
     );
   } finally {
-    if (createdEphemeralDryRunSpace && !keepOpen) {
+    if (createdEphemeralSpace && !keepOpen) {
       await task.finish({ keep: [] });
     }
   }

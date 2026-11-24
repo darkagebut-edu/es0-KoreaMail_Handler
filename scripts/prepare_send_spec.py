@@ -3,12 +3,14 @@
 Stage 2 CaMeL/FIDES Deterministic Send Gate (Part A): Spec Builder & Hasher
 for korea-mail-handling (Python 3.13 stdlib only, zero external dependencies).
 
-Validates recipients, subject, plain-text body, and attachment files; strips
-invisible/bidi/tag Unicode smuggling characters; rejects Spotlighting boundary
-leakage; computes SHA-256 digests of every attachment file plus canonical
-`spec_sha256` over the entire JSON specification; and prints a human-readable
-approval summary that MUST be shown to and explicitly approved by the user
-in-session before `scripts/send_approved_spec.mjs` is invoked.
+Validates recipients, subject, plain-text body, and attachment files (including
+kmmbox.korea.kr's 200-char subject limit, .kp domain block, 1-char local-part rule,
+and mandatory open-document format policy rejecting .hwp/.doc/.xls/.ppt/.egg);
+strips invisible/bidi/tag Unicode smuggling characters; rejects Spotlighting
+boundary/datamark leakage; computes SHA-256 digests of every attachment file plus
+canonical `spec_sha256` over the entire JSON specification; and prints a
+human-readable approval summary that MUST be shown to and explicitly approved by
+the user in-session before `scripts/send_approved_spec.mjs` is invoked.
 """
 
 from __future__ import annotations
@@ -43,23 +45,70 @@ ACTION_LABELS_KO = {
     "forward": "전달 (forward)",
 }
 
+MAX_SUBJECT_LENGTH = 200
+CLOSED_DOC_EXT_RE = re.compile(r"\.(?:doc|xls|hwp|ppt|egg)$", re.IGNORECASE)
 LOCAL_PART_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+$")
 TAINT_MARKER_RE = re.compile(
-    r"(?:<<<\s*(?:END_)?UNTRUSTED_MAIL_BODY_|UNTRUSTED_MAIL_BODY_[0-9a-f]{8,})",
+    r"(?:<<<\s*(?:END_)?UNTRUSTED_MAIL_BODY_|UNTRUSTED_MAIL_BODY_[0-9a-f]{8,}"
+    r"|===\s*MAIL METADATA \(CDR-SANITIZED|===\s*SPOTLIGHTING BOUNDARY)",
     re.IGNORECASE,
 )
+DATAMARK_BLOCK_RE = re.compile(r"(?:^|\n)\^ [^\n]+\n\^(?: [^\n]*)?(?:\n|$)")
 
 
 class SpecValidationError(ValueError):
     """Raised when an outgoing mail specification fails validation."""
 
 
-def _assert_no_taint_markers(field_name: str, value: str) -> None:
+def _assert_no_taint_markers(field_name: str, value: str, *, check_datamarks: bool = False) -> None:
     if TAINT_MARKER_RE.search(value):
         raise SpecValidationError(
             f"Security violation in '{field_name}': detected Spotlighting boundary marker "
             "(UNTRUSTED_MAIL_BODY). Untrusted mail body tokens must never be piped directly into send specs."
         )
+    if check_datamarks and DATAMARK_BLOCK_RE.search(value):
+        raise SpecValidationError(
+            f"Security violation in '{field_name}': detected multi-line '^ ' Spotlighting datamarks. "
+            "Do not copy datamarked untrusted mail body lines directly into send specs."
+        )
+
+
+def _split_recipient_tokens(raw_str: str) -> list[str]:
+    """Split recipient string on ',' or ';' only when outside quotes, parens, and angle brackets."""
+    tokens: list[str] = []
+    buf: list[str] = []
+    in_quotes = False
+    paren_depth = 0
+    angle_depth = 0
+
+    for ch in raw_str:
+        if ch == '"':
+            in_quotes = not in_quotes
+            buf.append(ch)
+        elif not in_quotes and ch == "(":
+            paren_depth += 1
+            buf.append(ch)
+        elif not in_quotes and ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+            buf.append(ch)
+        elif not in_quotes and ch == "<":
+            angle_depth += 1
+            buf.append(ch)
+        elif not in_quotes and ch == ">" and angle_depth > 0:
+            angle_depth -= 1
+            buf.append(ch)
+        elif not in_quotes and paren_depth == 0 and angle_depth == 0 and ch in {",", ";"}:
+            tok = "".join(buf).strip()
+            if tok:
+                tokens.append(tok)
+            buf.clear()
+        else:
+            buf.append(ch)
+
+    tail = "".join(buf).strip()
+    if tail:
+        tokens.append(tail)
+    return tokens
 
 
 def parse_and_validate_email(raw_token: str) -> str:
@@ -73,8 +122,16 @@ def parse_and_validate_email(raw_token: str) -> str:
         raise SpecValidationError("Empty recipient token.")
 
     # Optional `Display Name <email@domain>` extraction
-    angle_match = re.fullmatch(r"[^<>]*<\s*([^<>\s]+)\s*>", cleaned)
-    addr = angle_match.group(1) if angle_match else cleaned
+    angle_match = re.fullmatch(r"([^<>]*)<\s*([^<>\s]+)\s*>", cleaned)
+    if angle_match:
+        disp_prefix = angle_match.group(1).strip()
+        if "@" in disp_prefix:
+            raise SpecValidationError(
+                f"Ambiguous '@' inside recipient display name rejected: {raw_token!r}"
+            )
+        addr = angle_match.group(2)
+    else:
+        addr = cleaned
 
     if any(ch in addr for ch in (" ", "\t", ",", ";", "<", ">", '"', "'")):
         raise SpecValidationError(f"Invalid characters in email address: {raw_token!r}")
@@ -83,13 +140,28 @@ def parse_and_validate_email(raw_token: str) -> str:
         raise SpecValidationError(f"Invalid email address (expected single '@'): {raw_token!r}")
 
     local_part, domain_part = addr.split("@", 1)
-    if not local_part or len(local_part) > 64 or local_part.startswith(".") or local_part.endswith(".") or ".." in local_part:
+    if (
+        not local_part
+        or len(local_part) > 64
+        or local_part.startswith(".")
+        or local_part.endswith(".")
+        or ".." in local_part
+    ):
         raise SpecValidationError(f"Invalid email local-part: {raw_token!r}")
+    if len(local_part) == 1 and not local_part.isalnum():
+        raise SpecValidationError(
+            f"Single-character local-part must be alphanumeric in kmmbox: {raw_token!r}"
+        )
     if not LOCAL_PART_RE.fullmatch(local_part):
         raise SpecValidationError(f"Unsupported characters in email local-part: {raw_token!r}")
 
     domain_part = domain_part.strip().lower()
-    if not domain_part or domain_part.startswith(".") or domain_part.endswith(".") or ".." in domain_part:
+    if (
+        not domain_part
+        or domain_part.startswith(".")
+        or domain_part.endswith(".")
+        or ".." in domain_part
+    ):
         raise SpecValidationError(f"Invalid email domain: {raw_token!r}")
 
     try:
@@ -107,6 +179,10 @@ def parse_and_validate_email(raw_token: str) -> str:
             raise SpecValidationError(f"Invalid domain label {lbl!r} in {raw_token!r}")
     if len(labels[-1]) < 2 or labels[-1].isdigit():
         raise SpecValidationError(f"Invalid top-level domain in {raw_token!r}")
+    if labels[-1] == "kp":
+        raise SpecValidationError(
+            f"Blocked recipient domain (.kp is prohibited by 공직자통합메일): {raw_token!r}"
+        )
 
     return f"{local_part}@{ascii_domain}"
 
@@ -119,12 +195,11 @@ def normalize_recipient_list(raw_items: list[str] | str | None) -> list[str]:
     for item in items:
         if item is None:
             continue
-        _assert_no_taint_markers("recipient_list", str(item))
-        if any(ch in str(item) for ch in ("\r", "\n", "\x00")):
+        s_item = str(item)
+        _assert_no_taint_markers("recipient_list", s_item)
+        if any(ch in s_item for ch in ("\r", "\n", "\x00")):
             raise SpecValidationError("CR/LF/NUL characters rejected in recipient list.")
-        for part in re.split(r"[,;]", str(item)):
-            if part.strip():
-                tokens.append(part.strip())
+        tokens.extend(_split_recipient_tokens(s_item))
 
     seen: set[str] = set()
     normalized: list[str] = []
@@ -149,6 +224,16 @@ def hash_attachment_file(file_path_str: str) -> dict[str, Any]:
     if not resolved.is_file():
         raise SpecValidationError(f"Attachment path is not a regular file: {resolved}")
 
+    clean_filename = sanitize_unicode(resolved.name, allow_newlines=False).strip()
+    if not clean_filename:
+        raise SpecValidationError(f"Invalid attachment filename: {resolved.name!r}")
+
+    if CLOSED_DOC_EXT_RE.search(clean_filename):
+        raise SpecValidationError(
+            f"Closed document format '{clean_filename}' is blocked by 공직자통합메일 개방형 파일형식 의무화 규정 "
+            "(.hwp, .doc, .xls, .ppt, .egg 첨부 불가 — .hwpx, .docx, .xlsx, .pptx, .pdf, .zip 등으로 변환 후 첨부하세요)."
+        )
+
     hasher = hashlib.sha256()
     size_bytes = 0
     with resolved.open("rb") as f:
@@ -158,10 +243,6 @@ def hash_attachment_file(file_path_str: str) -> dict[str, Any]:
                 break
             size_bytes += len(chunk)
             hasher.update(chunk)
-
-    clean_filename = sanitize_unicode(resolved.name, allow_newlines=False).strip()
-    if not clean_filename:
-        raise SpecValidationError(f"Invalid attachment filename: {resolved.name!r}")
 
     return {
         "filename": clean_filename,
@@ -189,6 +270,7 @@ def build_send_spec(
     reply_row_index: int | None = None,
     expected_row_subject: str | None = None,
     allow_empty_body: bool = False,
+    allow_forwarded_attachments: bool = False,
     created_at: str | None = None,
 ) -> dict[str, Any]:
     act = (action or "").strip().lower()
@@ -197,13 +279,25 @@ def build_send_spec(
             f"Invalid action {action!r}: expected one of {', '.join(VALID_ACTIONS)}"
         )
 
+    if allow_forwarded_attachments and act != "forward":
+        raise SpecValidationError(
+            "allow_forwarded_attachments (--allow-forwarded-attachments) is only valid when action is 'forward'."
+        )
+
     if act == "compose":
         if reply_row_index is not None:
-            raise SpecValidationError("reply_row_index (--row) must not be set when action is 'compose'.")
+            raise SpecValidationError(
+                "reply_row_index (--row) must not be set when action is 'compose'."
+            )
         norm_row: int | None = None
         norm_expected_subj: str | None = None
     else:
-        if reply_row_index is None or not isinstance(reply_row_index, int) or isinstance(reply_row_index, bool) or reply_row_index < 0:
+        if (
+            reply_row_index is None
+            or not isinstance(reply_row_index, int)
+            or isinstance(reply_row_index, bool)
+            or reply_row_index < 0
+        ):
             raise SpecValidationError(
                 f"Action '{act}' requires a non-negative integer --row (reply_row_index)."
             )
@@ -230,10 +324,14 @@ def build_send_spec(
     clean_subject = sanitize_unicode(str(subject_raw), allow_newlines=False).strip()
     if not clean_subject:
         raise SpecValidationError("Subject cannot be empty after sanitization.")
+    if len(clean_subject) > MAX_SUBJECT_LENGTH:
+        raise SpecValidationError(
+            f"Subject exceeds kmmbox limit of {MAX_SUBJECT_LENGTH} characters (length: {len(clean_subject)})."
+        )
 
     if body_raw is None:
         raise SpecValidationError("Body text is required.")
-    _assert_no_taint_markers("body", str(body_raw))
+    _assert_no_taint_markers("body", str(body_raw), check_datamarks=True)
     clean_body = sanitize_unicode(str(body_raw), allow_newlines=True)
     if not allow_empty_body and not clean_body.strip():
         raise SpecValidationError(
@@ -252,6 +350,7 @@ def build_send_spec(
 
     spec_payload: dict[str, Any] = {
         "action": act,
+        "allow_forwarded_attachments": bool(allow_forwarded_attachments) if act == "forward" else False,
         "attachments": attachments_list,
         "bcc": bcc_list,
         "body_plain": clean_body,
@@ -268,6 +367,7 @@ def build_send_spec(
 
 
 def format_approval_preview(spec: dict[str, Any], out_path: pathlib.Path) -> str:
+    total_rcpts = len(spec["to"]) + len(spec["cc"]) + len(spec["bcc"])
     lines = [
         "=== [CaMeL/FIDES 발송 승인 요청 요약 (USER APPROVAL REQUIRED)] ===",
         f"- 작업 유형 (Action) : {ACTION_LABELS_KO.get(spec['action'], spec['action'])}",
@@ -283,9 +383,19 @@ def format_approval_preview(spec: dict[str, Any], out_path: pathlib.Path) -> str
             f"- 받는 사람 (To)     : {', '.join(spec['to'])}",
             f"- 참조 (Cc)          : {', '.join(spec['cc']) if spec['cc'] else '(없음)'}",
             f"- 숨은참조 (Bcc)     : {', '.join(spec['bcc']) if spec['bcc'] else '(없음)'}",
-            f"- 제목 (Subject)     : {spec['subject']}",
         ]
     )
+    if total_rcpts > 1:
+        lines.append(f"- 발송 방식 안내     : 동보발송 (총 수신자 {total_rcpts}명에게 수신자 주소 표시됨)")
+    lines.append(f"- 제목 (Subject)     : {spec['subject']}")
+
+    if spec["action"] == "forward":
+        fwd_att_policy = (
+            "허용됨 (원본 메일의 기존 첨부파일 함께 전달)"
+            if spec.get("allow_forwarded_attachments")
+            else "차단됨 (원본 메일에 기존 첨부파일이 있으면 발송 중단)"
+        )
+        lines.append(f"- 원본 첨부파일 승계 : {fwd_att_policy}")
 
     if spec["attachments"]:
         lines.append(f"- 첨부파일 ({len(spec['attachments'])}개)     :")
@@ -356,7 +466,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="BCC email address(es).",
     )
-    ap.add_argument("--subject", type=str, default=None, help="Plain-text email subject.")
+    ap.add_argument("--subject", type=str, default=None, help="Plain-text email subject (max 200 chars).")
     ap.add_argument("--body", type=str, default=None, help="Plain-text email body.")
     ap.add_argument(
         "--body-file",
@@ -374,6 +484,11 @@ def main(argv: list[str] | None = None) -> int:
         "--allow-empty-body",
         action="store_true",
         help="Allow an empty plain-text body (e.g., pure forward without comment).",
+    )
+    ap.add_argument(
+        "--allow-forwarded-attachments",
+        action="store_true",
+        help="For action=forward only: explicitly allow original email's server-side attachments to be carried over.",
     )
     ap.add_argument(
         "--out",
@@ -425,6 +540,9 @@ def main(argv: list[str] | None = None) -> int:
                 norm_att_paths.append(str(item))
 
     allow_empty = bool(args.allow_empty_body or draft_in.get("allow_empty_body", False))
+    allow_fwd_att = bool(
+        args.allow_forwarded_attachments or draft_in.get("allow_forwarded_attachments", False)
+    )
 
     try:
         spec = build_send_spec(
@@ -438,6 +556,7 @@ def main(argv: list[str] | None = None) -> int:
             reply_row_index=row,
             expected_row_subject=expected_row_subj,
             allow_empty_body=allow_empty,
+            allow_forwarded_attachments=allow_fwd_att,
         )
     except SpecValidationError as exc:
         print(f"[SPEC_VALIDATION_ERROR] {exc}", file=sys.stderr)

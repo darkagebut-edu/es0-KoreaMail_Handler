@@ -116,7 +116,7 @@ Write a UTF-8 JSON draft input file (using Antigravity's file tool so Windows Po
 }
 ```
 
-For `reply` (`답장`), `replyall` (`전체답장`), or `forward` (`전달`), include `"reply_row_index": <0-based row>` (and optional `"expected_row_subject": "<substring>"` to guard against inbox row shifts):
+For `reply` (`답장`), `replyall` (`전체답장`), or `forward` (`전달`), include `"reply_row_index": <0-based row>` (plus optional `"expected_row_subject": "<substring>"` to guard against inbox row shifts, and for `forward` only, `"allow_forwarded_attachments": true` when the user explicitly approves carrying over the original mail's server-side attachments; note `kmmbox` enforces subject ≤ 200 chars and blocks closed attachment formats `.hwp`/`.doc`/`.xls`/`.ppt`/`.egg`):
 
 ```json
 {

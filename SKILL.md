@@ -78,7 +78,7 @@ async function dismissDialogIfPresent(page) {
       return msg;
     }
   } catch (err) {
-    if (err?.code === "EGO_PAGE_DIALOG_OPENED") {
+    if (err?.code === "EGO_PAGE_DIALOG_OPENED" || err?.name === "PageDialogOpenedError") {
       await page.acceptDialog();
       await page.waitForTimeout(800);
       return err.dialog?.message || "dialog";
@@ -184,7 +184,7 @@ async function dismissDialogIfPresent(page) {
       return msg;
     }
   } catch (err) {
-    if (err?.code === "EGO_PAGE_DIALOG_OPENED") {
+    if (err?.code === "EGO_PAGE_DIALOG_OPENED" || err?.name === "PageDialogOpenedError") {
       await page.acceptDialog();
       await page.waitForTimeout(800);
       return err.dialog?.message || "dialog";
@@ -292,7 +292,7 @@ async function dismissDialogs(page, maxDialogs = 3) {
         continue;
       }
     } catch (err) {
-      if (err?.code === "EGO_PAGE_DIALOG_OPENED") {
+      if (err?.code === "EGO_PAGE_DIALOG_OPENED" || err?.name === "PageDialogOpenedError") {
         msgs.push(err.dialog?.message || "dialog");
         await page.acceptDialog();
         await page.waitForTimeout(800);
@@ -363,7 +363,7 @@ async function dismissDialogIfPresent(page) {
       return msg;
     }
   } catch (err) {
-    if (err?.code === "EGO_PAGE_DIALOG_OPENED") {
+    if (err?.code === "EGO_PAGE_DIALOG_OPENED" || err?.name === "PageDialogOpenedError") {
       await page.acceptDialog();
       await page.waitForTimeout(800);
       return err.dialog?.message || "dialog";
@@ -450,7 +450,7 @@ for (let i = 0; i < 3; i++) {
       continue;
     }
   } catch (err) {
-    if (err?.code === "EGO_PAGE_DIALOG_OPENED") {
+    if (err?.code === "EGO_PAGE_DIALOG_OPENED" || err?.name === "PageDialogOpenedError") {
       dialogMsgs.push(err.dialog?.message || "dialog");
       await page.acceptDialog();
       await page.waitForTimeout(800);
@@ -504,7 +504,8 @@ Once `LOGGED_IN` on `https://kmmbox.korea.kr/mail/mainframe`, follow [`reference
      ```powershell
      python "C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/prepare_send_spec.py" --input-json "<ARTIFACT_DIR>/scratch/korea-mail/draft-input.json" --out "<ARTIFACT_DIR>/scratch/korea-mail/send-spec.json"
      ```
-     - Supported `action` values: `"compose"` (`메일쓰기`), `"reply"` (`답장`, requires `row`), `"replyall"` (`전체답장`, requires `row`), `"forward"` (`전달`, requires `row`).
+     - Supported `action` values: `"compose"` (`메일쓰기`), `"reply"` (`답장`, requires `row`), `"replyall"` (`전체답장`, requires `row`), `"forward"` (`전달`, requires `row`; original server-side attachments are blocked unless `"allow_forwarded_attachments": true` / `--allow-forwarded-attachments` is explicitly set and approved).
+     - Enforces `kmmbox` rules upfront: subject ≤ 200 chars, `.kp` domain block, and mandatory open-document format policy (`.hwp`/`.doc`/`.xls`/`.ppt`/`.egg` rejected; use `.hwpx`/`.docx`/`.xlsx`/`.pptx`/`.pdf`/`.zip`).
    - **Step 3B (Present Preview & Obtain Explicit In-Session User Approval):** Show the printed summary (`작업 유형`, `받는 사람`, `참조`, `숨은참조`, `제목`, `본문`, `첨부파일 및 SHA-256`, `spec_sha256`) verbatim to the user and wait for explicit approval.
    - **Step 3C (Execute Approved Spec with TOCTOU Re-Verification):** Only after explicit user approval, run [`scripts/send_approved_spec.mjs`](scripts/send_approved_spec.mjs) passing `?spec=...&hash=<spec_sha256>&spaceId=<taskSpaceId>`:
      ```powershell
