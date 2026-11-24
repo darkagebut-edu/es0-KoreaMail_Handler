@@ -1,0 +1,18 @@
+# Python cache & bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Secrets & environment
+.env
+.env.*
+
+# Ephemeral scratch / temp outputs (CDR raw AST, draft specs, QR captures)
+scratch/
+*.tmp
+*.bak
+*.log
+
+# OS artifacts
+.DS_Store
+Thumbs.db
