@@ -1,0 +1,727 @@
+// Stage 1 CDR (Part A): Browser-side visible DOM & header extractor for 공직자통합메일
+// Traverses iframe#mail-viewpanel-r3-iframe using real Chromium getComputedStyle,
+// dropping <script>, <style>, HTML comments, display:none, visibility:hidden,
+// opacity < 0.1, font-size < 4px, line-height === 0, zero-size clipped boxes,
+// offscreen elements, and foreground ~= background low-contrast hidden text.
+//
+// SECURITY INVARIANT:
+// Never prints raw email subject/headers/body or page.snapshot() to stdout.
+// Writes raw visible AST JSON to ?out=<absolute_path> for scripts/cdr_sanitize.py.
+//
+// Usage (via ego-browser nodejs — remember process.env is NOT inherited):
+//   ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/read_mail_cdr.mjs?spaceId=7&row=0&out=C:/.../raw-mail.json')"
+
+import fs from "node:fs/promises";
+import path from "node:path";
+
+const params = new URL(import.meta.url).searchParams;
+const outPathRaw = (params.get("out") || "").trim();
+const spaceIdParam = params.get("spaceId");
+const rowParam = params.get("row");
+const fixtureUrl = (params.get("fixtureUrl") || "").trim();
+const keepOpen = params.get("keepOpen") === "1";
+
+if (!outPathRaw || !path.isAbsolute(outPathRaw)) {
+  throw new Error(
+    "Missing or non-absolute ?out=<absolute_json_path> query parameter. Raw mail data must never be printed to stdout."
+  );
+}
+
+if (fixtureUrl && !fixtureUrl.startsWith("file:///")) {
+  throw new Error("fixtureUrl must be a local file:/// URL when provided.");
+}
+
+const rowIndex =
+  rowParam !== null && rowParam !== "" ? Number.parseInt(rowParam, 10) : null;
+if (rowIndex !== null && (!Number.isInteger(rowIndex) || rowIndex < 0)) {
+  throw new Error(`Invalid ?row=${rowParam}: expected non-negative integer.`);
+}
+
+let requestedSpaceId = null;
+if (spaceIdParam !== null && spaceIdParam !== "") {
+  requestedSpaceId = Number.parseInt(spaceIdParam, 10);
+  if (!Number.isInteger(requestedSpaceId) || requestedSpaceId < 0) {
+    throw new Error(`Invalid ?spaceId=${spaceIdParam}: expected positive integer.`);
+  }
+  if (requestedSpaceId === 0) {
+    throw new Error("Core Guardrail violation: refusing to access user-owned Space 0.");
+  }
+}
+
+async function dismissDialogIfPresent(page) {
+  try {
+    const info = await page.info();
+    if (info?.dialog) {
+      const msg = info.dialog.message || "";
+      await page.acceptDialog();
+      await page.waitForTimeout(800);
+      return msg;
+    }
+  } catch (err) {
+    if (err?.code === "EGO_PAGE_DIALOG_OPENED") {
+      await page.acceptDialog();
+      await page.waitForTimeout(800);
+      return err.dialog?.message || "dialog";
+    }
+    throw err;
+  }
+  return null;
+}
+
+let task;
+let createdTemporaryFixtureSpace = false;
+
+if (fixtureUrl && requestedSpaceId === null) {
+  task = await taskSpace("korea-mail-cdr-fixture");
+  createdTemporaryFixtureSpace = true;
+} else if (requestedSpaceId !== null) {
+  const spaces = await listTaskSpaces();
+  const entry = spaces.find((s) => s.id === requestedSpaceId);
+  if (!entry) {
+    throw new Error(`TaskSpace ${requestedSpaceId} does not exist.`);
+  }
+  if (entry.id === 0 || (entry.ownership === "user" && entry.createdBy === "user")) {
+    throw new Error(
+      `Core Guardrail violation: refusing to touch user-owned TaskSpace ${requestedSpaceId}.`
+    );
+  }
+  task = await taskSpace(requestedSpaceId);
+} else {
+  task = await taskSpace("korea-mail-handling");
+}
+
+if (task.spaceId === 0) {
+  throw new Error("Core Guardrail violation: resolved TaskSpace is 0.");
+}
+
+const pages = await task.pages();
+const page = pages[0] ?? task.page("p1");
+
+try {
+  if (fixtureUrl) {
+    await page.goto(fixtureUrl, { timeout: 15000 });
+    await page.waitForLoadState();
+    await page.waitForTimeout(300);
+  } else {
+    const currentUrl = await page.url();
+    if (!currentUrl.startsWith("https://kmmbox.korea.kr/mail/")) {
+      await page.goto("https://kmmbox.korea.kr/mail/mainframe", { timeout: 20000 });
+      await page.waitForTimeout(1500);
+    }
+    const alertMsg = await dismissDialogIfPresent(page);
+    const postUrl = await page.url();
+    const isLoggedIn =
+      !alertMsg &&
+      postUrl.startsWith("https://kmmbox.korea.kr/mail/") &&
+      !postUrl.includes("login");
+    if (!isLoggedIn) {
+      console.log(
+        JSON.stringify({
+          status: "SESSION_EXPIRED",
+          taskSpaceId: task.spaceId,
+          url: postUrl,
+          alertMsg,
+        })
+      );
+      process.exit(0);
+    }
+
+    if (rowIndex !== null) {
+      // Mark any existing viewer document so we can detect fresh iframe load
+      await page.evaluate(() => {
+        const ifr = document.querySelector("iframe#mail-viewpanel-r3-iframe");
+        if (ifr?.contentDocument) {
+          ifr.contentDocument.__cdrStaleMarker = true;
+        }
+      });
+
+      // CRITICAL ExtJS Grid Gotcha: click at { x: 25, y: 10 } to avoid timeMillis overlay
+      await page.click(`div.x-grid3-col-subject >> nth=${rowIndex}`, {
+        position: { x: 25, y: 10 },
+        label: "open mail row for CDR",
+      });
+
+      await page.waitForSelector("iframe#mail-viewpanel-r3-iframe", {
+        state: "visible",
+        timeout: 10000,
+      });
+
+      try {
+        await page.waitForFunction(
+          () => {
+            const ifr = document.querySelector("iframe#mail-viewpanel-r3-iframe");
+            const doc = ifr?.contentDocument;
+            return Boolean(
+              doc &&
+                !doc.__cdrStaleMarker &&
+                doc.readyState === "complete" &&
+                (doc.querySelector("#content") || doc.querySelector("#subject-text"))
+            );
+          },
+          undefined,
+          { timeout: 4000 }
+        );
+      } catch {
+        // Same row re-clicked or fast load: wait briefly and ensure readyState complete
+        await page.waitForTimeout(1000);
+      }
+      await page.waitForTimeout(400);
+    } else {
+      await page.waitForSelector("iframe#mail-viewpanel-r3-iframe", {
+        state: "visible",
+        timeout: 10000,
+      });
+    }
+  }
+
+  const extracted = await page.evaluate(
+    ({ allowTopDocumentFallback }) => {
+      const iframe = document.querySelector("iframe#mail-viewpanel-r3-iframe");
+      const doc = iframe?.contentDocument || (allowTopDocumentFallback ? document : null);
+      const win = iframe?.contentWindow || (allowTopDocumentFallback ? window : null);
+
+      if (!doc || !win) {
+        return { error: "mail-viewpanel-r3-iframe contentDocument not ready" };
+      }
+
+      const DROP_TAGS = new Set([
+        "SCRIPT",
+        "STYLE",
+        "NOSCRIPT",
+        "TEMPLATE",
+        "IFRAME",
+        "FRAME",
+        "FRAMESET",
+        "OBJECT",
+        "EMBED",
+        "APPLET",
+        "SVG",
+        "CANVAS",
+        "META",
+        "LINK",
+        "HEAD",
+        "TITLE",
+        "AUDIO",
+        "VIDEO",
+        "MAP",
+        "AREA",
+      ]);
+
+      const BLOCK_TAGS = new Set([
+        "DIV",
+        "P",
+        "H1",
+        "H2",
+        "H3",
+        "H4",
+        "H5",
+        "H6",
+        "BLOCKQUOTE",
+        "PRE",
+        "SECTION",
+        "ARTICLE",
+        "HEADER",
+        "FOOTER",
+        "MAIN",
+        "ASIDE",
+        "NAV",
+        "ADDRESS",
+        "FIGCAPTION",
+        "FIGURE",
+        "DL",
+        "DT",
+        "DD",
+        "FORM",
+        "FIELDSET",
+        "TR",
+      ]);
+
+      const stats = {
+        droppedTags: 0,
+        droppedHiddenStyles: 0,
+        droppedLowContrast: 0,
+        droppedOffscreen: 0,
+      };
+
+      function parseRgba(str) {
+        if (!str || str === "transparent") return [0, 0, 0, 0];
+        const m = str.match(
+          /rgba?\(\s*([0-9.]+)[\s,]+([0-9.]+)[\s,]+([0-9.]+)(?:[\s,/]+([0-9.]+))?\s*\)/i
+        );
+        if (!m) return null;
+        return [
+          Math.min(255, Math.max(0, parseFloat(m[1]))),
+          Math.min(255, Math.max(0, parseFloat(m[2]))),
+          Math.min(255, Math.max(0, parseFloat(m[3]))),
+          m[4] !== undefined ? Math.min(1, Math.max(0, parseFloat(m[4]))) : 1,
+        ];
+      }
+
+      function parseGradientStops(bgImage) {
+        if (!bgImage || bgImage === "none" || !bgImage.includes("gradient")) {
+          return [];
+        }
+        const stops = [];
+        const re = /rgba?\(\s*[0-9.]+[\s,]+[0-9.]+[\s,]+[0-9.]+(?:[\s,/]+[0-9.]+)?\s*\)/gi;
+        let match;
+        while ((match = re.exec(bgImage)) !== null) {
+          const c = parseRgba(match[0]);
+          if (c) stops.push(c);
+        }
+        return stops;
+      }
+
+      function compositeColor(fg, bg) {
+        const a = fg[3];
+        if (a <= 0) return [bg[0], bg[1], bg[2]];
+        if (a >= 1) return [fg[0], fg[1], fg[2]];
+        return [
+          fg[0] * a + bg[0] * (1 - a),
+          fg[1] * a + bg[1] * (1 - a),
+          fg[2] * a + bg[2] * (1 - a),
+        ];
+      }
+
+      function relLuminance(rgb) {
+        const chan = (v) => {
+          const s = v / 255;
+          return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * chan(rgb[0]) + 0.7152 * chan(rgb[1]) + 0.0722 * chan(rgb[2]);
+      }
+
+      function isLowContrast(renderedRgb, bgRgb) {
+        const dist = Math.hypot(
+          renderedRgb[0] - bgRgb[0],
+          renderedRgb[1] - bgRgb[1],
+          renderedRgb[2] - bgRgb[2]
+        );
+        const l1 = relLuminance(renderedRgb);
+        const l2 = relLuminance(bgRgb);
+        const contrast = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        return contrast < 1.12 || (dist < 22 && contrast < 1.18);
+      }
+
+      function computeInitialContext(startEl) {
+        const chain = [];
+        let cur = startEl?.parentElement || null;
+        while (cur) {
+          chain.push(cur);
+          cur = cur.parentElement;
+        }
+        chain.reverse();
+        let bg = [255, 255, 255];
+        let opacity = 1.0;
+        let hasUnknownBgImage = false;
+        for (const anc of chain) {
+          const cs = win.getComputedStyle(anc);
+          if (cs.display === "none" || anc.hidden) {
+            return null;
+          }
+          const op = parseFloat(cs.opacity);
+          if (Number.isFinite(op)) opacity *= op;
+          const c = parseRgba(cs.backgroundColor);
+          if (c && c[3] > 0) {
+            bg = compositeColor(c, bg);
+          }
+          if (cs.backgroundImage && cs.backgroundImage !== "none" && /url\(/i.test(cs.backgroundImage)) {
+            hasUnknownBgImage = true;
+          }
+        }
+        if (opacity < 0.1) return null;
+        return { bg, opacity, hasUnknownBgImage, gradientStops: [] };
+      }
+
+      function stepElementContext(el, parentCtx) {
+        const tag = el.tagName?.toUpperCase() || "";
+        if (DROP_TAGS.has(tag)) {
+          stats.droppedTags++;
+          return null;
+        }
+        if (tag === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "hidden") {
+          stats.droppedTags++;
+          return null;
+        }
+        if (el.hidden) {
+          stats.droppedHiddenStyles++;
+          return null;
+        }
+
+        const cs = win.getComputedStyle(el);
+        if (cs.display === "none") {
+          stats.droppedHiddenStyles++;
+          return null;
+        }
+
+        const ownOpacity = Number.isFinite(parseFloat(cs.opacity)) ? parseFloat(cs.opacity) : 1.0;
+        const opacity = parentCtx.opacity * ownOpacity;
+        if (opacity < 0.1) {
+          stats.droppedHiddenStyles++;
+          return null;
+        }
+
+        // Clip / zero-transform checks
+        const clip = (cs.clip || "").replace(/\s+/g, "");
+        const clipPath = (cs.clipPath || "").replace(/\s+/g, "");
+        const transform = (cs.transform || "").replace(/\s+/g, "");
+        if (
+          clip === "rect(0px,0px,0px,0px)" ||
+          /^inset\((?:50%|100%)/.test(clipPath) ||
+          /^circle\(0/.test(clipPath) ||
+          /^polygon\(0%?0%?,0%?0%?/.test(clipPath) ||
+          transform === "matrix(0,0,0,0,0,0)" ||
+          /scale\(0(?:,0)?\)/.test(transform)
+        ) {
+          stats.droppedHiddenStyles++;
+          return null;
+        }
+
+        // Zero-box overflow clipping (e.g., max-height:0; overflow:hidden; height:1px; overflow:hidden)
+        if (tag !== "BR" && tag !== "HR" && tag !== "TR" && tag !== "TBODY" && tag !== "THEAD") {
+          const ovX = cs.overflowX;
+          const ovY = cs.overflowY;
+          const clipsX = ovX === "hidden" || ovX === "clip";
+          const clipsY = ovY === "hidden" || ovY === "clip";
+          if (clipsX || clipsY) {
+            const rect = el.getBoundingClientRect();
+            if ((clipsX && rect.width < 2) || (clipsY && rect.height < 2)) {
+              stats.droppedHiddenStyles++;
+              return null;
+            }
+          }
+        }
+
+        let bg = parentCtx.bg;
+        let hasUnknownBgImage = parentCtx.hasUnknownBgImage;
+        let gradientStops = parentCtx.gradientStops;
+
+        const bgCol = parseRgba(cs.backgroundColor);
+        if (bgCol && bgCol[3] > 0) {
+          bg = compositeColor(bgCol, bg);
+          if (bgCol[3] > 0.85) {
+            hasUnknownBgImage = false;
+            gradientStops = [];
+          }
+        }
+
+        if (cs.backgroundImage && cs.backgroundImage !== "none") {
+          if (/url\(/i.test(cs.backgroundImage)) {
+            hasUnknownBgImage = true;
+          } else if (cs.backgroundImage.includes("gradient")) {
+            const stops = parseGradientStops(cs.backgroundImage);
+            if (stops.length > 0) {
+              gradientStops = stops.map((s) => compositeColor(s, bg));
+            }
+          }
+        }
+
+        return { cs, ctx: { bg, opacity, hasUnknownBgImage, gradientStops } };
+      }
+
+      function checkVisibleTextNode(textNode, parentCs, ctx) {
+        const raw = textNode.nodeValue || "";
+        if (!raw) return null;
+        // Preserve single whitespace separators between inline siblings without running heavy checks
+        if (raw.trim().length === 0) {
+          return /[\t \n\r]/.test(raw) ? " " : null;
+        }
+
+        if (parentCs.visibility === "hidden" || parentCs.visibility === "collapse") {
+          stats.droppedHiddenStyles++;
+          return null;
+        }
+
+        const fontSize = parseFloat(parentCs.fontSize);
+        if (Number.isFinite(fontSize) && fontSize < 4) {
+          stats.droppedHiddenStyles++;
+          return null;
+        }
+
+        if (parentCs.lineHeight && parentCs.lineHeight !== "normal") {
+          const lh = parseFloat(parentCs.lineHeight);
+          if (Number.isFinite(lh) && lh <= 0.5) {
+            stats.droppedHiddenStyles++;
+            return null;
+          }
+        }
+
+        // Check actual rendered glyph bounding box & offscreen coordinates
+        const range = doc.createRange();
+        range.selectNodeContents(textNode);
+        const rRect = range.getBoundingClientRect();
+        if (rRect.width < 0.5 || rRect.height < 0.5) {
+          stats.droppedHiddenStyles++;
+          return null;
+        }
+        const docLeft = rRect.left + win.scrollX;
+        const docRight = rRect.right + win.scrollX;
+        const docTop = rRect.top + win.scrollY;
+        const docBottom = rRect.bottom + win.scrollY;
+        if (
+          docRight <= 0 ||
+          docBottom <= 0 ||
+          docLeft < -500 ||
+          docTop < -500 ||
+          docLeft > 20000
+        ) {
+          stats.droppedOffscreen++;
+          return null;
+        }
+
+        // Foreground vs effective ancestor background contrast check
+        const fillStr =
+          parentCs.webkitTextFillColor && parentCs.webkitTextFillColor !== ""
+            ? parentCs.webkitTextFillColor
+            : parentCs.color;
+        const fg = parseRgba(fillStr) || parseRgba(parentCs.color);
+        if (fg) {
+          const effAlpha = fg[3] * ctx.opacity;
+          if (effAlpha < 0.1) {
+            stats.droppedLowContrast++;
+            return null;
+          }
+          if (!ctx.hasUnknownBgImage) {
+            if (ctx.gradientStops && ctx.gradientStops.length > 0) {
+              const hiddenOnAllStops = ctx.gradientStops.every((stopBg) => {
+                const ren = compositeColor([fg[0], fg[1], fg[2], effAlpha], stopBg);
+                return isLowContrast(ren, stopBg);
+              });
+              if (hiddenOnAllStops) {
+                stats.droppedLowContrast++;
+                return null;
+              }
+            } else {
+              const ren = compositeColor([fg[0], fg[1], fg[2], effAlpha], ctx.bg);
+              if (isLowContrast(ren, ctx.bg)) {
+                stats.droppedLowContrast++;
+                return null;
+              }
+            }
+          }
+        }
+
+        return raw;
+      }
+
+      function walkNode(node, parentCs, ctx) {
+        if (node.nodeType === 8 /* COMMENT_NODE */) {
+          return null;
+        }
+        if (node.nodeType === 3 /* TEXT_NODE */) {
+          if (!parentCs) return null;
+          const txt = checkVisibleTextNode(node, parentCs, ctx);
+          return txt !== null ? { type: "text", text: txt } : null;
+        }
+        if (node.nodeType !== 1 /* ELEMENT_NODE */) {
+          return null;
+        }
+
+        const el = node;
+        const tag = el.tagName.toUpperCase();
+        if (tag === "BR") return { type: "br" };
+        if (tag === "HR") return { type: "hr" };
+
+        const stepped = stepElementContext(el, ctx);
+        if (!stepped) return null;
+        const { cs, ctx: nextCtx } = stepped;
+
+        if (tag === "A") {
+          const children = walkChildren(el, cs, nextCtx);
+          if (children.length === 0) return null;
+          return {
+            type: "link",
+            rawHref: el.getAttribute("href") || "",
+            resolvedHref: el.href || "",
+            children,
+          };
+        }
+
+        if (tag === "TABLE") {
+          const role = (el.getAttribute("role") || "").toLowerCase();
+          // Collect direct TR elements belonging to this table (not nested tables)
+          const trEls = Array.from(el.querySelectorAll("tr")).filter(
+            (tr) => tr.closest("table") === el
+          );
+          const hasNestedTable = Array.from(el.querySelectorAll("table")).some((sub) => {
+            if (sub === el || sub.offsetWidth <= 0 || sub.offsetHeight <= 0) return false;
+            const subCs = win.getComputedStyle(sub);
+            return (
+              subCs.display !== "none" &&
+              subCs.visibility !== "hidden" &&
+              (Number.isNaN(parseFloat(subCs.opacity)) || parseFloat(subCs.opacity) >= 0.1)
+            );
+          });
+
+          if (role === "presentation" || role === "none" || hasNestedTable) {
+            const children = walkChildren(el, cs, nextCtx);
+            return children.length > 0 ? { type: "block", tag: "DIV", children } : null;
+          }
+
+          const rows = [];
+          for (const tr of trEls) {
+            const trStep = stepElementContext(tr, nextCtx);
+            if (!trStep) continue;
+            const cellEls = Array.from(tr.children).filter((c) => {
+              const ct = c.tagName?.toUpperCase();
+              return ct === "TD" || ct === "TH";
+            });
+            const cells = [];
+            for (const cell of cellEls) {
+              const cellStep = stepElementContext(cell, trStep.ctx);
+              if (!cellStep) continue;
+              const cellChildren = walkChildren(cell, cellStep.cs, cellStep.ctx);
+              cells.push({
+                type: "cell",
+                isHeader: cell.tagName.toUpperCase() === "TH",
+                colspan: Math.min(20, Math.max(1, cell.colSpan || 1)),
+                children: cellChildren,
+              });
+            }
+            if (cells.length > 0) {
+              rows.push({ type: "tr", cells });
+            }
+          }
+          if (rows.length === 0) return null;
+          return { type: "table", rows };
+        }
+
+        if (tag === "UL" || tag === "OL") {
+          const children = walkChildren(el, cs, nextCtx);
+          return children.length > 0
+            ? { type: "list", ordered: tag === "OL", children }
+            : null;
+        }
+
+        if (tag === "LI") {
+          const children = walkChildren(el, cs, nextCtx);
+          return children.length > 0 ? { type: "li", children } : null;
+        }
+
+        const children = walkChildren(el, cs, nextCtx);
+        if (children.length === 0) return null;
+
+        if (BLOCK_TAGS.has(tag) || cs.display === "block" || cs.display === "list-item") {
+          return { type: "block", tag, children };
+        }
+        return { type: "inline", children };
+      }
+
+      function walkChildren(el, cs, ctx) {
+        const out = [];
+        for (const child of el.childNodes) {
+          const res = walkNode(child, cs, ctx);
+          if (res) out.push(res);
+        }
+        return out;
+      }
+
+      function extractVisiblePlainText(rootEl) {
+        if (!rootEl) return "";
+        const initCtx = computeInitialContext(rootEl);
+        if (!initCtx) return "";
+        const stepped = stepElementContext(rootEl, initCtx);
+        if (!stepped) return "";
+        const ast = walkChildren(rootEl, stepped.cs, stepped.ctx);
+        const flatten = (nodes) =>
+          nodes
+            .map((n) => {
+              if (n.type === "text") return n.text;
+              if (n.type === "br") return "\n";
+              if (n.children) return flatten(n.children);
+              return "";
+            })
+            .join("");
+        return flatten(ast).replace(/\s+/g, " ").trim();
+      }
+
+      // 1. Metadata extraction (using visibility checks so hidden header spans are also stripped)
+      const subjectEl = doc.querySelector("#subject-text");
+      const subject = extractVisiblePlainText(subjectEl);
+
+      const headers = {};
+      for (const dt of Array.from(doc.querySelectorAll("dt.text"))) {
+        const label = extractVisiblePlainText(dt);
+        const dd = dt.nextElementSibling;
+        if (label && dd && dd.tagName?.toUpperCase() === "DD") {
+          headers[label] = extractVisiblePlainText(dd);
+        }
+      }
+
+      // Fallback date lookup if not present in dt/dd pairs
+      let fallbackDate = "";
+      const dateCand = doc.querySelector(
+        "#receive-date, .view-date, .mail-date, .header-date, dd.date, .date"
+      );
+      if (dateCand && (!doc.querySelector("#content") || !doc.querySelector("#content").contains(dateCand))) {
+        fallbackDate = extractVisiblePlainText(dateCand);
+      }
+
+      const attachSet = new Set();
+      const attachments = [];
+      for (const a of Array.from(
+        doc.querySelectorAll('.attach-list a[onclick*="attachDownload"], .attach-list .attach-name')
+      )) {
+        const name = extractVisiblePlainText(a);
+        if (
+          name &&
+          name !== "다운로드" &&
+          name !== "미리보기" &&
+          name !== "PC저장" &&
+          !attachSet.has(name)
+        ) {
+          attachSet.add(name);
+          attachments.push(name);
+        }
+      }
+
+      // 2. Body AST extraction
+      const bodyRoot = doc.querySelector("#content") || doc.body;
+      const rootInitCtx = computeInitialContext(bodyRoot);
+      let bodyAst = [];
+      if (bodyRoot && rootInitCtx) {
+        const steppedBody = stepElementContext(bodyRoot, rootInitCtx);
+        if (steppedBody) {
+          bodyAst = walkChildren(bodyRoot, steppedBody.cs, steppedBody.ctx);
+        }
+      }
+
+      return {
+        schema: "korea-mail-cdr-raw/0.1.0",
+        extractedAt: new Date().toISOString(),
+        metadataRaw: {
+          subject,
+          headers,
+          fallbackDate,
+          attachments,
+        },
+        bodyAst,
+        browserCdrStats: stats,
+      };
+    },
+    { allowTopDocumentFallback: Boolean(fixtureUrl) }
+  );
+
+  if (extracted?.error) {
+    throw new Error(extracted.error);
+  }
+
+  await fs.mkdir(path.dirname(outPathRaw), { recursive: true });
+  const serialized = JSON.stringify(extracted, null, 2);
+  await fs.writeFile(outPathRaw, serialized, "utf8");
+
+  console.log(
+    JSON.stringify({
+      status: "CDR_RAW_EXTRACTED",
+      taskSpaceId: task.spaceId,
+      rowIndex,
+      outPath: outPathRaw,
+      attachmentCount: extracted.metadataRaw?.attachments?.length || 0,
+      browserCdrStats: extracted.browserCdrStats,
+      nextStep: "Run scripts/cdr_sanitize.py on outPath. Do NOT call page.snapshot() while mail body is open.",
+    })
+  );
+} finally {
+  if (createdTemporaryFixtureSpace && !keepOpen) {
+    await task.finish({ keep: [] });
+  }
+}
