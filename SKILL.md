@@ -1,8 +1,8 @@
 ---
 name: korea-mail-handling
-description: Automate and manage 공직자통합메일 (https://mail.korea.kr / https://kmmbox.korea.kr/mail/mainframe) and 주소록 (/card/mainframe) via ego-browser entirely inside Antigravity (including smartphone Web Remote, zero external channels). Uses v0.2.0 Warm Tab retention (~33ms reuse via session_manager.mjs) + 30-minute Keep-Alive (keepalive.mjs), System 1 mechanical RPA dispatcher + System 2 structured escalation (kmmbox_rpa.mjs), dual-path in-session re-authentication (ID/OTP and 모바일 공무원증 QR), and a 2-stage CDI prompt-injection defense (Stage 1 CDR + Spotlighting via read_mail_cdr.mjs & cdr_sanitize.py; Stage 2 CaMeL/FIDES deterministic SHA-256 send gate via prepare_send_spec.py & send_approved_spec.mjs). Use when the user asks to check, search, summarize, draft, send, reply, forward, delete, classify folders, manage contacts/groups, keep alive, or log out of 공직자통합메일.
+description: Automate and manage 공직자통합메일 (https://mail.korea.kr / https://kmmbox.korea.kr/mail/mainframe) and 주소록 (/card/mainframe) via ego-browser entirely inside Antigravity (including smartphone Web Remote, zero external channels). Uses v0.2.1 Warm Tab retention (~33ms reuse via session_manager.mjs) + 30-minute Keep-Alive (keepalive.mjs), System 1 mechanical RPA dispatcher + System 2 structured escalation (kmmbox_rpa.mjs), dual-path in-session re-authentication (ID/OTP and non-blocking 모바일 공무원증 QR auto-watch via qr_login.mjs), and a 2-stage CDI prompt-injection defense (Stage 1 CDR + Spotlighting via read_mail_cdr.mjs & cdr_sanitize.py; Stage 2 CaMeL/FIDES deterministic SHA-256 send gate via prepare_send_spec.py & send_approved_spec.mjs). Use when the user asks to check, search, summarize, draft, send, reply, forward, delete, classify folders, manage contacts/groups, keep alive, or log out of 공직자통합메일.
 metadata:
-  version: "0.2.0"
+  version: "0.2.1"
 ---
 
 # korea-mail-handling (공직자통합메일)
@@ -53,8 +53,8 @@ Follow the `ego-browser` skill (`ego-browser skill` if needed):
   ```powershell
   ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/kmmbox_rpa.mjs?op=list_mails&argsFile=<ARTIFACT_DIR>/scratch/korea-mail/rpa-args.json&deleteArgsFile=1')"
   ```
-- For login rounds (Path A / Path B), write UTF-8 `.mjs` files under `<ARTIFACT_DIR>/scratch/korea-mail/` using the file tool and pass ephemeral ASCII values (`?id=...`, `?otp=...`) via ESM URL query parameters.
-- Do **not** call `task.finish()` while waiting for the user to scan a QR code or enter an OTP (closing the page loses the QR session or hidden `#encVal` token). On normal operational turns, bundled scripts automatically call `await task.finish({ keep: ["p1"] })` once at turn end.
+- For Path B (`모바일 공무원증` QR login), always invoke the bundled [`scripts/qr_login.mjs`](scripts/qr_login.mjs) (`?op=open` → immediate `?op=watch` auto-polling without waiting for manual chat confirmation; `?op=refresh` / `?op=cancel` if expired or cancelled). For Path A (`ID / OTP`), write UTF-8 `.mjs` files under `<ARTIFACT_DIR>/scratch/korea-mail/` using the file tool and pass ephemeral ASCII values (`?id=...`, `?otp=...`) via ESM URL query parameters.
+- Do **not** call `task.finish()` while waiting for the user to scan a QR code or enter an OTP (closing the page loses the QR session or hidden `#encVal` token). On normal operational turns (and upon `qr_login.mjs?op=watch` detecting successful login), bundled scripts automatically call `await task.finish({ keep: ["p1"] })` once at turn end.
 
 ---
 
@@ -62,8 +62,9 @@ Follow the `ego-browser` skill (`ego-browser skill` if needed):
 
 | Script | Role | Runtime |
 | --- | --- | --- |
-| [`scripts/session_manager.mjs`](scripts/session_manager.mjs) | **Session & Warm Tab Manager (`v0.2.0`):** Claims/adopts agent Warm Tab (`ownership === "user" && createdBy === "agent"`), verifies/extends `/loginextend.json`, persists `session-state.json`, executes explicit `/logout` (`op=read_state\|verify\|extend\|record_login\|logout`) | `ego-browser nodejs` / `node` (`read_state`) |
-| [`scripts/keepalive.mjs`](scripts/keepalive.mjs) | **30-Min Keep-Alive (`v0.2.0`):** Extends Warm Tab via `POST /loginextend.json` without closing it; records `DISCONNECTED_BY_SERVER` + exits `2` on ~10h server hard-cap or expiry so cron stops cleanly | `ego-browser nodejs` |
+| [`scripts/session_manager.mjs`](scripts/session_manager.mjs) | **Session & Warm Tab Manager (`v0.2.0+`):** Claims/adopts agent Warm Tab (`ownership === "user" && createdBy === "agent"`), verifies/extends `/loginextend.json`, persists `session-state.json`, executes explicit `/logout` (`op=read_state\|verify\|extend\|record_login\|logout`) | `ego-browser nodejs` / `node` (`read_state`) |
+| [`scripts/qr_login.mjs`](scripts/qr_login.mjs) | **Path B QR Auto-Login (`v0.2.1`):** Opens `mail.korea.kr` QR modal via `li.no3 a`, recovers hung tabs via `task.newPage()`, suppresses `window.alert` to prevent countdown renderer freeze, captures `#authQrImg`, non-blockingly polls `window.qrCodeLogin()` every `2000ms` until redirected to `kmmbox.korea.kr`, auto-dismisses `#login-ipinfo-overlay`, persists `ACTIVE` to `session-state.json`, and retains Warm Tab (`op=open\|watch\|refresh\|cancel`) | `ego-browser nodejs` |
+| [`scripts/keepalive.mjs`](scripts/keepalive.mjs) | **30-Min Keep-Alive (`v0.2.0+`):** Extends Warm Tab via `POST /loginextend.json` without closing it; records `DISCONNECTED_BY_SERVER` + exits `2` on ~10h server hard-cap or expiry so cron stops cleanly | `ego-browser nodejs` |
 | [`scripts/kmmbox_rpa.mjs`](scripts/kmmbox_rpa.mjs) | **System 1 RPA Dispatcher (`v0.2.0`):** Deterministic URL-encoded XHR + ExtJS UI sync for mail list/search, seen/unseen, folder tree/create/move, mail delete, and address-book contact/group CRUD + structured System 2 error codes | `ego-browser nodejs` |
 | [`scripts/read_mail_cdr.mjs`](scripts/read_mail_cdr.mjs) | **Stage 1A CDR:** Traverses `iframe#mail-viewpanel-r3-iframe` with `getComputedStyle`, drops hidden/low-contrast/offscreen/script DOM nodes, writes raw AST JSON without printing mail text to stdout, and retains Warm Tab (`keep: ["p1"]`) | `ego-browser nodejs` |
 | [`scripts/cdr_sanitize.py`](scripts/cdr_sanitize.py) | **Stage 1B CDR:** Python 3.13 stdlib sanitizer — strips zero-width/bidi/Unicode-tag/control chars, normalizes NFKC, formats Markdown `<table>` & `[도메인: ...]` links, outputs metadata + randomized-nonce Spotlighting (`^ ` datamarked) | `python` (stdlib only) |
@@ -369,162 +370,74 @@ If `LOGIN_INCOMPLETE`, report the exact `dialogMsgs` to the user and offer to re
 
 ---
 
-### Path B: Multi-Device / Secondary Screen (`모바일 공무원증` QR Login)
+### Path B: Multi-Device / Secondary Screen (`모바일 공무원증` Non-Blocking QR Auto-Login — `v0.2.1`)
 
-Use this when the user can view Antigravity on a PC, tablet, or secondary display and scan the QR code using the `모바일 공무원증` app on their smartphone.
+Use this when the user can view Antigravity on a PC, tablet, or secondary display and scan the QR code using the `모바일 공무원증` app on their smartphone. Always execute Path B deterministically via [`scripts/qr_login.mjs`](scripts/qr_login.mjs) — **never** write ad-hoc QR `.mjs` snippets:
 
-#### Path B — Round 1: Open QR Modal & Capture Image
+- **Why `li.no3 a` is mandatory (never `text=모바일 공무원증`):** On `https://mail.korea.kr/`, `page.click("text=모바일 공무원증")` fails with `Locator text=모바일 공무원증 matched 4 elements, but none can receive input` (3 hidden matches exist inside `#layer-popup-qr`). `scripts/qr_login.mjs` uniquely clicks `li.no3 a` and waits for `#authQrImg` (`data:image/png;base64,...`) + `#qrLoginButton`.
+- **Why `window.alert` suppression + immediate `?op=watch` are mandatory:** When `mail.korea.kr`'s ~2-minute QR countdown (`trStatusInfo`) expires — or if a synchronous native `alert()` fires while unattached — Chromium's renderer freezes (`PageUnresponsiveError: did not answer Runtime.evaluate within 15000ms`), and waiting for a manual `"스캔 완료"` chat reply races against the 2-minute countdown. `scripts/qr_login.mjs` recovers any hung tab (`task.newPage()` + closing the hung tab), overrides `window.alert` immediately on `mail.korea.kr`, and non-blockingly polls `window.qrCodeLogin()` every `2000ms` as soon as the QR artifact is displayed.
 
-Replace `<ARTIFACT_DIR>` with the current conversation's artifact directory using forward slashes (e.g. `C:/Users/<user>/.gemini/antigravity/brain/<conversation-id>`).
+#### Path B — Step 1: Open QR Modal & Capture Image (`?op=open`)
 
-```js
-import fs from "node:fs/promises";
+Replace `<ARTIFACT_DIR>` with the current conversation's artifact directory using forward slashes (e.g. `C:/Users/<user>/.gemini/antigravity/brain/<conversation-id>`). Pass `&spaceId=<taskSpaceId>` if a login `taskSpace` was already created, or omit `spaceId` to let `qr_login.mjs` safely acquire/create the agent login space:
 
-const SPACE_ID = <taskSpaceId>;
-const QR_OUTPUT_PATH = "<ARTIFACT_DIR>/korea-mail-qr.png";
-
-async function dismissDialogIfPresent(page) {
-  try {
-    const info = await page.info();
-    if (info?.dialog) {
-      const msg = info.dialog.message || "";
-      await page.acceptDialog();
-      await page.waitForTimeout(800);
-      return msg;
-    }
-  } catch (err) {
-    if (err?.code === "EGO_PAGE_DIALOG_OPENED" || err?.name === "PageDialogOpenedError") {
-      await page.acceptDialog();
-      await page.waitForTimeout(800);
-      return err.dialog?.message || "dialog";
-    }
-    throw err;
-  }
-  return null;
-}
-
-const task = await taskSpace(SPACE_ID);
-const page = task.page("p1");
-
-await page.goto("https://mail.korea.kr/", { timeout: 20000 });
-await page.waitForTimeout(1000);
-await dismissDialogIfPresent(page);
-
-await page.click("text=모바일 공무원증", { label: "open mobile ID QR modal" });
-await page.waitForTimeout(800);
-const secAlert = await dismissDialogIfPresent(page);
-if ((await page.url()).includes("installSecurity")) {
-  console.log(JSON.stringify({ status: "SECURITY_HANDOFF", url: await page.url(), alertMsg: secAlert }));
-} else {
-  await page.waitForSelector("#authQrImg", { state: "visible", timeout: 10000 });
-  await page.waitForSelector("#qrLoginButton", { state: "visible", timeout: 10000 });
-
-  const qrData = await page.evaluate(() => {
-    const img = document.querySelector("#authQrImg");
-    const src = img?.getAttribute("src") || "";
-    const bodyText = document.body.innerText || "";
-    const timerMatch = bodyText.match(/유효시간\s*([0-9]+분\s*[0-9]+초|[0-9]+초)/);
-    return { src, timer: timerMatch ? timerMatch[1] : null };
-  });
-
-  let captureMethod = "dom-base64";
-  if (qrData.src.startsWith("data:image/png;base64,")) {
-    const b64 = qrData.src.slice("data:image/png;base64,".length);
-    await fs.writeFile(QR_OUTPUT_PATH, Buffer.from(b64, "base64"));
-  } else {
-    captureMethod = "page-screenshot";
-    await page.screenshot({ path: QR_OUTPUT_PATH });
-  }
-
-  // Keep taskSpace open while waiting for the user to scan the QR code!
-  console.log(
-    JSON.stringify({
-      status: "QR_REQUIRED",
-      taskSpaceId: task.spaceId,
-      qrPath: QR_OUTPUT_PATH,
-      captureMethod,
-      timer: qrData.timer,
-    })
-  );
-}
+```powershell
+ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/qr_login.mjs?op=open&qrOut=<ARTIFACT_DIR>/korea-mail-qr.png')"
 ```
 
-1. **Display the QR image in the Antigravity session:** Create/update a concise user-facing Markdown artifact in `<ARTIFACT_DIR>/korea-mail-qr-login.md` embedding `![모바일 공무원증 QR 코드](file:///<ARTIFACT_DIR>/korea-mail-qr.png)` with the remaining validity window (`유효시간`, ~2 minutes), or embed it directly in your response.
-2. **Ask the user in-session** via `ask_question`:
-   - `(Recommended) 스캔 완료 — 로그인 진행`
-   - `QR 만료됨 — 새 QR 코드 다시 발급`
-   - `로그인 취소`
-3. **Handle the user's choice:**
-   - **Scanned (`스캔 완료`):** Run Path B — Round 2 below to click `#qrLoginButton` (`확인`).
-   - **Expired (`QR 만료됨`):** Resume `taskSpace(SPACE_ID)`, click `#qrLoginClose` (`취소`) or reload, click `text=모바일 공무원증`, overwrite `<ARTIFACT_DIR>/korea-mail-qr.png`, and re-prompt.
-   - **Cancel (`로그인 취소`):** Resume `taskSpace(SPACE_ID)` and call `await task.finish({ keep: [] })`.
-
-#### Path B — Round 2: Complete Login After User Scans QR
-
 ```js
-const SPACE_ID = <taskSpaceId>;
-const task = await taskSpace(SPACE_ID);
-const page = task.page("p1");
-
-await page.click("#qrLoginButton", { label: "confirm mobile ID QR login" });
-await page.waitForTimeout(2500);
-
-const dialogMsgs = [];
-for (let i = 0; i < 3; i++) {
-  try {
-    const info = await page.info();
-    if (info?.dialog) {
-      dialogMsgs.push(info.dialog.message || "");
-      await page.acceptDialog();
-      await page.waitForTimeout(800);
-      continue;
-    }
-  } catch (err) {
-    if (err?.code === "EGO_PAGE_DIALOG_OPENED" || err?.name === "PageDialogOpenedError") {
-      dialogMsgs.push(err.dialog?.message || "dialog");
-      await page.acceptDialog();
-      await page.waitForTimeout(800);
-      continue;
-    }
-    throw err;
-  }
-  break;
-}
-
-await page.waitForTimeout(1000);
-const url = await page.url();
-const loggedIn = url.startsWith("https://kmmbox.korea.kr/mail/") && !url.includes("login");
-console.log(JSON.stringify({ status: loggedIn ? "LOGGED_IN" : "LOGIN_INCOMPLETE", taskSpaceId: task.spaceId, url, dialogMsgs }));
-if (loggedIn) {
-  await page.evaluate(() => {
-    if (window.loginIpInfo && typeof window.loginIpInfo === "object") {
-      window.loginIpInfo.hold = false;
-      try {
-        window.loginIpInfo.close?.({ stopPropagation() {}, preventDefault() {}, cancelBubble: false });
-      } catch {}
-      window.loginIpInfo.show = () => {};
-      window.loginIpInfo.execute = () => {};
-    }
-    for (const id of ["login-ipinfo", "login-ipinfo-overlay"]) {
-      const el = document.getElementById(id);
-      if (el) {
-        el.classList.remove("false");
-        el.classList.add("x-hidden");
-        el.style.display = "none";
-      }
-    }
-  });
-  const hasMailViewerOpen = await page.evaluate(() =>
-    Boolean(document.querySelector("iframe#mail-viewpanel-r3-iframe"))
-  );
-  if (!hasMailViewerOpen) {
-    console.log(await page.snapshot());
-  }
-}
+// Underlying Step 1 flow encapsulated in scripts/qr_login.mjs (?op=open):
+// Recovers hung tabs via task.newPage(), clicks li.no3 a, suppresses window.alert,
+// saves #authQrImg to qrOut, and leaves taskSpace open (without calling finish()).
+const QR_OUT = "<ARTIFACT_DIR>/korea-mail-qr.png";
+console.log({ qrSelector: "li.no3 a", qrImg: "#authQrImg", qrOut: QR_OUT });
 ```
 
-If `LOGGED_IN`, immediately persist `status: "ACTIVE"` and retain the Warm Tab (`keep: ["p1"]`) via `scripts/session_manager.mjs?op=record_login&spaceId=<taskSpaceId>` (or proceed directly into the requested `kmmbox_rpa.mjs` / `read_mail_cdr.mjs` operation), and ensure the `*/30 * * * *` Keep-Alive cron is scheduled.
-If `LOGIN_INCOMPLETE` (e.g., `"검증이 완료되지 않았습니다."` or QR expired), tell the user the exact `dialogMsgs` and offer to retry `확인` or refresh the QR modal (`#qrLoginClose` → `text=모바일 공무원증`) in the same `taskSpace`.
+- Returns `{ ok: true, status: "QR_READY", taskSpaceId, pageLabel, qrPath, captureMethod, timer }` while leaving the `taskSpace` open for Step 2.
+- If `status === "SECURITY_HANDOFF"` (`/installSecurity.jsp`), stop immediately and hand off to the user.
+- If `status === "ALREADY_LOGGED_IN"`, the Warm Tab is already active on `kmmbox.korea.kr` (`keep: ["p1"]`) — skip Step 2 and proceed directly to Step 3!
+
+#### Path B — Step 2: Display QR Artifact & Immediately Launch Non-Blocking Auto-Watch (`?op=watch`)
+
+**Do NOT ask the user to click `"스캔 완료"` in chat before polling!** Immediately after Step 1 returns `QR_READY` (in the **same** turn):
+
+1. **Create/update user-facing artifact `<ARTIFACT_DIR>/korea-mail-qr-login.md`:**
+   - Embed `![모바일 공무원증 QR 코드](file:///<ARTIFACT_DIR>/korea-mail-qr.png)` and display the remaining validity window (`유효시간`, ~2 minutes).
+   - Instruct the user to open the `모바일 공무원증` app on their smartphone and scan the QR code — login completes **automatically** within ~2 seconds of phone authentication without needing a chat reply.
+   - **Critical User Takeover Warning:** Explicitly warn the user in `<ARTIFACT_DIR>/korea-mail-qr-login.md` **NOT to click inside the `ego-browser` window** while QR auto-watch is running, because clicking inside `ego-browser` activates Ego Lite User Takeover (`ownership: "agentDelegatedToUser"`) and pauses automation.
+2. **Launch `?op=watch` immediately** (e.g. via `run_command` with `WaitMsBeforeAsync: 5000` and `NotificationTimeoutSeconds: 120` so it watches in the background while the user views the QR artifact):
+
+```powershell
+ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/qr_login.mjs?op=watch&spaceId=<taskSpaceId>&timeoutMs=110000')"
+```
+
+```js
+// Underlying Step 2 non-blocking auto-watch encapsulated in scripts/qr_login.mjs (?op=watch):
+// Suppresses window.alert (preventing renderer freeze & dialog flicker over QR), polls
+// window.qrCodeLogin() every 2000ms until redirected to https://kmmbox.korea.kr/mail/...,
+// dismisses #login-ipinfo-overlay, writes status: "ACTIVE", and calls finish({ keep: [page.label] }).
+const SPACE_ID = <taskSpaceId>;
+console.log({ watchSpaceId: SPACE_ID, pollIntervalMs: 2000, timeoutMs: 110000 });
+```
+
+#### Path B — Step 3: Handle `watch` Completion (`LOGGED_IN` / `QR_TIMEOUT` / `USER_TAKEOVER`)
+
+- **`status === "LOGGED_IN"`:**
+  - `scripts/qr_login.mjs` has already verified the redirect to `https://kmmbox.korea.kr/mail/...`, dismissed any post-redirect informational dialogs and `#login-ipinfo-overlay`, persisted `status: "ACTIVE"` to `session-state.json`, and called `await task.finish({ keep: [page.label] })` to retain the Warm Tab (`"현재 코리아메일 로그인 세션 보유 중"`).
+  - Ensure the `*/30 * * * *` Keep-Alive cron is scheduled (Step 1B) and proceed immediately into the user's requested `kmmbox_rpa.mjs` / `read_mail_cdr.mjs` / `send_approved_spec.mjs` workflow!
+- **`status === "QR_TIMEOUT"`:**
+  - The ~2-minute QR window elapsed without scan completion, and the renderer remains responsive (`window.alert` suppressed). Ask the user whether to re-issue a fresh QR code or cancel:
+  - **Refresh QR in the same `taskSpace` (`#qrLoginClose` → `li.no3 a`):**
+    ```powershell
+    ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/qr_login.mjs?op=refresh&spaceId=<taskSpaceId>&qrOut=<ARTIFACT_DIR>/korea-mail-qr.png')"
+    ```
+    Then refresh `<ARTIFACT_DIR>/korea-mail-qr-login.md` and launch `?op=watch&spaceId=<taskSpaceId>&timeoutMs=110000` again.
+  - **Cancel cleanly (`finish({ keep: [] })`):**
+    ```powershell
+    ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/qr_login.mjs?op=cancel&spaceId=<taskSpaceId>')"
+    ```
+- **`status === "USER_TAKEOVER"` (`ownership === "agentDelegatedToUser"`):**
+  - The user clicked inside the `ego-browser` window, transferring control to User Takeover. Inform the user gracefully without forcing control; once the user confirms resuming automation, re-run `?op=watch` or `?op=refresh` with `&reclaimTakeover=1`.
 
 ---
 
@@ -586,11 +499,11 @@ See [`references/mail-operations.md`](references/mail-operations.md) for full `k
 | Element / Endpoint | Selector / Path | Notes |
 | --- | --- | --- |
 | Mainframe URLs (logged-in) | `https://kmmbox.korea.kr/mail/mainframe`, `/card/mainframe` | Same origin; fires JS `alert` if session expired (60+ min idle) |
-| IP-change notice overlay | `#login-ipinfo-overlay`, `#login-ipinfo` | Auto-dismissed via `session_manager.mjs`, `read_mail_cdr.mjs`, and `send_approved_spec.mjs` |
+| IP-change notice overlay | `#login-ipinfo-overlay`, `#login-ipinfo` | Auto-dismissed via `session_manager.mjs`, `qr_login.mjs`, `read_mail_cdr.mjs`, and `send_approved_spec.mjs` |
 | Official session-extend & logout | `POST /loginextend.json`, `GET /logout` | `loginextend.json` returns `{"result":true}` when active, HTML when expired (`keepalive.mjs`); `/logout` invoked **only** by `session_manager.mjs?op=logout` on explicit user instruction |
 | Mail XHR endpoints (`kmmbox_rpa.mjs`) | `POST /mail/list/mailbox.json`, `/mail/manage/{seen,move,trash,remove}.json`, `/folder/treelist/mailbox.json`, `/folder/manage/addfolder.json` | Requires `application/x-www-form-urlencoded; charset=UTF-8`, `X-Requested-With: XMLHttpRequest`, repeated keys (`mailUids=1&mailUids=2`) |
 | Address-book XHR endpoints (`kmmbox_rpa.mjs`) | `POST /card/cardlist.json`, `/card/save.json`, `/card/manage/{removecard,removegrouprel,addgroup,removegroup}.json`, `/card/group/treelist.json` | `removecard.json` takes singular `grpUid`; `addgroup.json` passes `grpUid=-1` for top-level |
 | Mail row subject cell & viewer | `div.x-grid3-col-subject >> nth=N`, `iframe#mail-viewpanel-r3-iframe` | **Read ONLY via `scripts/read_mail_cdr.mjs` → `scripts/cdr_sanitize.py`; never `page.snapshot()` while open** |
 | Compose / Draft / Send DOM | `.x-btn-r3-mailwrite button`, `table#r3-list-btn-{reply,replyall,forward} button`, `ul#{to,cc,bcc}`, `input#subject`, `iframe#tx_canvas_wysiwyg`, `table#{attach,save,send} button` | **Operated ONLY via `scripts/prepare_send_spec.py` → `scripts/send_approved_spec.mjs`** |
 | ID / OTP login controls | `text=ID / OTP`, `#emailId`, `#emailIdButton button`, `#otpInfo`, `#otpNumber`, `#otpNumberButton` | `mail.korea.kr` Path A (`https://mail.korea.kr/otphelp?mode=1` setup guide) |
-| Mobile Civil Servant ID QR controls | `text=모바일 공무원증`, `#authQrImg`, `#qrLoginButton`, `#qrLoginClose` | `mail.korea.kr` Path B |
+| Mobile Civil Servant ID QR controls | `li.no3 a`, `#layer-popup-qr`, `#authQrImg`, `#elapsedTime`, `#qrLoginButton`, `#qrLoginClose`, `window.qrCodeLogin()` | **Operated via `scripts/qr_login.mjs`** (`mail.korea.kr` Path B — never use `text=모바일 공무원증`, which matches 4 nodes; `window.alert` suppressed + `qrCodeLogin()` auto-watched) |

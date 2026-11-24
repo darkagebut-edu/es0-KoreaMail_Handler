@@ -2186,6 +2186,9 @@ async function parseRpaCliInputs(overrides = null) {
     overrides?.stateFilePath || urlParams.get("stateFile") || fileArgs.stateFile || ""
   );
   const spaceIdRaw = overrides?.spaceIdRaw ?? urlParams.get("spaceId") ?? fileArgs.spaceId ?? null;
+  const spaceName =
+    String(overrides?.spaceName ?? urlParams.get("spaceName") ?? fileArgs.spaceName ?? "").trim() ||
+    DEFAULT_AGENT_SPACE_NAME;
   const fixtureUrl = String(
     overrides?.fixtureUrl ?? urlParams.get("fixtureUrl") ?? fileArgs.fixtureUrl ?? ""
   ).trim();
@@ -2204,6 +2207,7 @@ async function parseRpaCliInputs(overrides = null) {
     args: mergedArgs,
     stateFilePath,
     spaceIdRaw,
+    spaceName,
     fixtureUrl,
     keepOpen,
     noExitCode,
@@ -2221,7 +2225,7 @@ export async function runKmmboxRpa(overrides = null) {
     const acquired = await acquireWarmSession({
       requestedSpaceId: cfg.spaceIdRaw,
       stateFilePath: cfg.stateFilePath,
-      spaceName: DEFAULT_AGENT_SPACE_NAME,
+      spaceName: cfg.spaceName || DEFAULT_AGENT_SPACE_NAME,
       createIfMissing: true,
       preferSavedSpace: true,
     });

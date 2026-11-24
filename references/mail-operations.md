@@ -1,14 +1,14 @@
-# 공직자통합메일 (`kmmbox.korea.kr`) v0.2.0 Operations, RPA & CDI Reference
+# 공직자통합메일 (`kmmbox.korea.kr`) v0.2.1 Operations, RPA & CDI Reference
 
-All XHR endpoints, form-urlencoded array rules, and ExtJS 3 DOM selectors below are verified against live `kmmbox.korea.kr` (`timeoutChecker.js`, `maillist.js`, `foldertree.js`, `movewindow.js`, `mailwrite.js`, `cardlist.js`, `grouplist.js`). Always execute inside an agent-created `taskSpace` — **never** touch Space 0 (`id === 0` or `createdBy === "user"`).
+All XHR endpoints, form-urlencoded array rules, and ExtJS 3 DOM selectors below are verified against live `kmmbox.korea.kr` (`timeoutChecker.js`, `maillist.js`, `foldertree.js`, `movewindow.js`, `mailwrite.js`, `cardlist.js`, `grouplist.js`) and `mail.korea.kr` (`kmail.js`, `login.js`). Always execute inside an agent-created `taskSpace` — **never** touch Space 0 (`id === 0` or `createdBy === "user"`).
 
 ---
 
-## 1. Session Lifecycle & Warm Tab Retention (`v0.2.0`)
+## 1. Session Lifecycle, QR Auto-Login & Warm Tab Retention (`v0.2.1`)
 
 ### 1.1 State Machine & `session-state.json`
 
-`scripts/session_manager.mjs` maintains gitignored `<SKILL_DIR>/session-state.json`:
+`scripts/session_manager.mjs` and `scripts/qr_login.mjs` maintain gitignored `<SKILL_DIR>/session-state.json`:
 
 | `status` | Meaning | Agent Action |
 | --- | --- | --- |
@@ -16,7 +16,7 @@ All XHR endpoints, form-urlencoded array rules, and ExtJS 3 DOM selectors below 
 | `"DISCONNECTED_BY_SERVER"` | Server ~10-hour hard-cap or 60-min idle expiry ended session (`reason: "서버 측 최대 세션 시간 경과 등으로 세션이 종료된 것으로 추정됨"`) | Stop Keep-Alive cron (`manage_task` `kill`); on next user request, explain server expiry and guide re-login |
 | `"USER_LOGGED_OUT"` | User explicitly requested logout (`session_manager.mjs?op=logout`) | Keep-Alive stopped; re-authenticate on next mail request |
 
-### 1.2 `session_manager.mjs` & `keepalive.mjs` Commands
+### 1.2 `session_manager.mjs`, `qr_login.mjs` & `keepalive.mjs` Commands
 
 ```powershell
 # Read persisted state offline (no browser call)
@@ -24,6 +24,16 @@ node "C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/session_
 
 # Verify or resume Warm Tab (~33ms if warm)
 ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/session_manager.mjs?op=verify')"
+
+# Path B Step 1: Open QR modal via li.no3 a, suppress window.alert, save #authQrImg (leaves space open)
+ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/qr_login.mjs?op=open&qrOut=<ARTIFACT_DIR>/korea-mail-qr.png')"
+
+# Path B Step 2: Immediately auto-watch window.qrCodeLogin() every 2000ms -> kmmbox redirect -> ACTIVE Warm Tab
+ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/qr_login.mjs?op=watch&spaceId=<SPACE_ID>&timeoutMs=110000')"
+
+# Path B Refresh / Cancel on QR_TIMEOUT
+ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/qr_login.mjs?op=refresh&spaceId=<SPACE_ID>&qrOut=<ARTIFACT_DIR>/korea-mail-qr.png')"
+ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/qr_login.mjs?op=cancel&spaceId=<SPACE_ID>')"
 
 # 30-minute Keep-Alive (POST /loginextend.json, retains Warm Tab)
 ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/keepalive.mjs')"

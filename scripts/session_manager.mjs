@@ -242,15 +242,28 @@ export function validateRequestedSpaceId(spaceIdRaw) {
   return parsed;
 }
 
-function isAgentKoreaMailSpace(entry) {
+function isCustomSpaceScope(spaceName) {
+  const trimmed = String(spaceName || "").trim();
+  return (
+    Boolean(trimmed) &&
+    trimmed !== DEFAULT_AGENT_SPACE_NAME &&
+    trimmed !== "korea-mail-logout"
+  );
+}
+
+function isAgentKoreaMailSpace(entry, targetSpaceName = DEFAULT_AGENT_SPACE_NAME) {
   if (!entry || entry.id === 0 || entry.createdBy !== "agent") {
     return false;
   }
   const name = String(entry.name || "");
+  if (isCustomSpaceScope(targetSpaceName)) {
+    const scope = String(targetSpaceName).trim();
+    return name === scope || name.startsWith(`${scope}-`);
+  }
   return name === DEFAULT_AGENT_SPACE_NAME || name.startsWith("korea-mail");
 }
 
-async function attachToExistingSpaceEntry(entry) {
+export async function attachToExistingSpaceEntry(entry) {
   assertSafeAgentSpaceEntry(entry, entry.id);
 
   if (entry.ownership === "user") {
@@ -270,7 +283,7 @@ async function attachToExistingSpaceEntry(entry) {
   return globalThis.taskSpace(entry.id);
 }
 
-async function resolveOrAdoptPrimaryPage(task) {
+export async function resolveOrAdoptPrimaryPage(task) {
   if (typeof task.pages === "function") {
     const managed = await task.pages();
     if (Array.isArray(managed) && managed.length > 0) {
@@ -314,10 +327,14 @@ export async function discoverAgentSessionSpace({
   requestedSpaceId = null,
   stateFilePath = DEFAULT_STATE_FILE,
   preferSavedSpace = true,
+  spaceName = DEFAULT_AGENT_SPACE_NAME,
 } = {}) {
   const explicitId = validateRequestedSpaceId(requestedSpaceId);
   const spaces =
     typeof globalThis.listTaskSpaces === "function" ? await globalThis.listTaskSpaces() : [];
+  const exactTargetName = isCustomSpaceScope(spaceName)
+    ? String(spaceName).trim()
+    : DEFAULT_AGENT_SPACE_NAME;
 
   let matchedEntry = null;
   if (explicitId !== null) {
@@ -331,17 +348,22 @@ export async function discoverAgentSessionSpace({
       const saved = await readSessionState(stateFilePath);
       if (saved.spaceId && saved.spaceId > 0) {
         const bySavedId = spaces.find((s) => s.id === saved.spaceId);
-        if (bySavedId && bySavedId.id !== 0 && bySavedId.createdBy === "agent") {
+        if (
+          bySavedId &&
+          bySavedId.id !== 0 &&
+          bySavedId.createdBy === "agent" &&
+          (!isCustomSpaceScope(spaceName) || isAgentKoreaMailSpace(bySavedId, spaceName))
+        ) {
           matchedEntry = bySavedId;
         }
       }
     }
     if (!matchedEntry) {
       const candidates = spaces
-        .filter((s) => isAgentKoreaMailSpace(s))
+        .filter((s) => isAgentKoreaMailSpace(s, spaceName))
         .sort((a, b) => {
-          const aExact = a.name === DEFAULT_AGENT_SPACE_NAME ? 1 : 0;
-          const bExact = b.name === DEFAULT_AGENT_SPACE_NAME ? 1 : 0;
+          const aExact = a.name === exactTargetName ? 1 : 0;
+          const bExact = b.name === exactTargetName ? 1 : 0;
           if (aExact !== bExact) return bExact - aExact;
           return (b.id || 0) - (a.id || 0);
         });
@@ -371,6 +393,7 @@ export async function acquireWarmSession({
     requestedSpaceId,
     stateFilePath,
     preferSavedSpace,
+    spaceName,
   });
 
   let task;
@@ -691,6 +714,7 @@ function parseCliInputs() {
 
   const op = (urlParams.get("op") || getArg("--op") || "verify").trim().toLowerCase();
   const spaceIdRaw = urlParams.get("spaceId") ?? getArg("--space-id");
+  const spaceName = (urlParams.get("spaceName") || getArg("--space-name") || "").trim();
   const stateFileRaw = urlParams.get("stateFile") || getArg("--state-file") || "";
   const fixtureUrl = (urlParams.get("fixtureUrl") || getArg("--fixture-url") || "").trim();
   const logoutUrl = (urlParams.get("logoutUrl") || getArg("--logout-url") || "").trim();
@@ -705,6 +729,7 @@ function parseCliInputs() {
   return {
     op,
     spaceIdRaw,
+    spaceName,
     stateFilePath: resolveStateFilePath(stateFileRaw),
     fixtureUrl,
     logoutUrl,
@@ -747,7 +772,7 @@ export async function runSessionManagerCli(overrides = null) {
         const { task, page } = await acquireWarmSession({
           requestedSpaceId: cfg.spaceIdRaw,
           stateFilePath: cfg.stateFilePath,
-          spaceName: "korea-mail-logout",
+          spaceName: cfg.spaceName || "korea-mail-logout",
           createIfMissing: true,
           preferSavedSpace: true,
         });
@@ -801,7 +826,7 @@ export async function runSessionManagerCli(overrides = null) {
       const { task, page, reusedWarmTab } = await acquireWarmSession({
         requestedSpaceId: cfg.spaceIdRaw,
         stateFilePath: cfg.stateFilePath,
-        spaceName: DEFAULT_AGENT_SPACE_NAME,
+        spaceName: cfg.spaceName || DEFAULT_AGENT_SPACE_NAME,
         createIfMissing: cfg.createIfMissing,
         preferSavedSpace: true,
       });

@@ -37,6 +37,7 @@ function parseKeepAliveInputs() {
   const params = new URL(import.meta.url).searchParams;
   const stateFilePath = resolveStateFilePath(params.get("stateFile") || "");
   const spaceIdRaw = params.get("spaceId");
+  const spaceName = (params.get("spaceName") || "").trim() || DEFAULT_AGENT_SPACE_NAME;
   const fixtureUrl = (params.get("fixtureUrl") || "").trim();
   const keepOpenParam = params.get("keepOpen");
   const keepOpen = keepOpenParam === null ? true : keepOpenParam !== "0";
@@ -47,7 +48,7 @@ function parseKeepAliveInputs() {
     throw new Error("FIXTURE_URL_ERROR: fixtureUrl must be a local file:/// URL.");
   }
 
-  return { stateFilePath, spaceIdRaw, fixtureUrl, keepOpen, force, noExitCode };
+  return { stateFilePath, spaceIdRaw, spaceName, fixtureUrl, keepOpen, force, noExitCode };
 }
 
 export async function runKeepAlive(overrides = null) {
@@ -102,6 +103,7 @@ export async function runKeepAlive(overrides = null) {
       requestedSpaceId: cfg.spaceIdRaw,
       stateFilePath: cfg.stateFilePath,
       preferSavedSpace: true,
+      spaceName: cfg.spaceName || DEFAULT_AGENT_SPACE_NAME,
     });
     if (
       matchedEntry &&
@@ -151,7 +153,7 @@ export async function runKeepAlive(overrides = null) {
   const { task, page, reusedWarmTab } = await acquireWarmSession({
     requestedSpaceId: cfg.spaceIdRaw,
     stateFilePath: cfg.stateFilePath,
-    spaceName: DEFAULT_AGENT_SPACE_NAME,
+    spaceName: cfg.spaceName || DEFAULT_AGENT_SPACE_NAME,
     createIfMissing: true,
     preferSavedSpace: true,
   });

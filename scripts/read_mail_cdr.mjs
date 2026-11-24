@@ -32,6 +32,7 @@ function parseInputs() {
   const params = new URL(import.meta.url).searchParams;
   const outPathRaw = (params.get("out") || "").trim();
   const spaceIdParam = params.get("spaceId");
+  const spaceName = (params.get("spaceName") || "").trim() || DEFAULT_AGENT_SPACE_NAME;
   const rowParam = params.get("row");
   const fixtureUrl = (params.get("fixtureUrl") || "").trim();
   const stateFileRaw = (params.get("stateFile") || "").trim();
@@ -74,6 +75,7 @@ function parseInputs() {
   return {
     outPathRaw,
     requestedSpaceId,
+    spaceName,
     rowIndex,
     fixtureUrl,
     keepOpen,
@@ -233,6 +235,7 @@ async function executeMain() {
   const {
     outPathRaw,
     requestedSpaceId,
+    spaceName,
     rowIndex,
     fixtureUrl,
     keepOpen,
@@ -266,7 +269,7 @@ async function executeMain() {
       const acquired = await acquireWarmSession({
         requestedSpaceId,
         stateFilePath,
-        spaceName: DEFAULT_AGENT_SPACE_NAME,
+        spaceName: spaceName || DEFAULT_AGENT_SPACE_NAME,
         createIfMissing: true,
         preferSavedSpace: !isEphemeralFixture || hasExplicitStateFile,
       });

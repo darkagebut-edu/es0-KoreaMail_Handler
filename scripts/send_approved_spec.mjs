@@ -61,6 +61,9 @@ function parseInputs() {
   const specPath = (urlParams.get("spec") || getArg("--spec") || "").trim();
   const expectedHash = (urlParams.get("hash") || getArg("--hash") || "").trim().toLowerCase();
   const spaceIdRaw = urlParams.get("spaceId") ?? getArg("--space-id");
+  const spaceName =
+    (urlParams.get("spaceName") || getArg("--space-name") || "").trim() ||
+    DEFAULT_AGENT_SPACE_NAME;
   const fixtureUrl = (urlParams.get("fixtureUrl") || getArg("--fixture-url") || "").trim();
   const stateFileRaw = (urlParams.get("stateFile") || getArg("--state-file") || "").trim();
   const dryRun =
@@ -91,6 +94,7 @@ function parseInputs() {
     specPath,
     expectedHash,
     spaceIdRaw,
+    spaceName,
     fixtureUrl,
     dryRun,
     saveDraftOnly,
@@ -551,6 +555,7 @@ async function executeMain() {
     specPath,
     expectedHash,
     spaceIdRaw,
+    spaceName,
     fixtureUrl,
     dryRun,
     saveDraftOnly,
@@ -624,7 +629,7 @@ async function executeMain() {
       const acquired = await acquireWarmSession({
         requestedSpaceId,
         stateFilePath,
-        spaceName: DEFAULT_AGENT_SPACE_NAME,
+        spaceName: spaceName || DEFAULT_AGENT_SPACE_NAME,
         createIfMissing: true,
         preferSavedSpace: true,
       });
@@ -708,6 +713,13 @@ async function executeMain() {
     // Open compose / reply / replyall / forward
     if (spec.action === "compose") {
       await markExistingEditorStale(page);
+      await page
+        .evaluate(() => {
+          document
+            .querySelector(".x-btn-r3-mailwrite button")
+            ?.scrollIntoView?.({ block: "center", inline: "nearest" });
+        })
+        .catch(() => {});
       await page.click(".x-btn-r3-mailwrite button", { label: "open compose tab" });
       await page.waitForTimeout(400);
       // Dismiss native confirm("메일쓰기 탭을 닫으시겠습니까?...") if a previous compose tab was open
@@ -1034,6 +1046,13 @@ async function executeMain() {
     }
 
     if (saveDraftOnly) {
+      await page
+        .evaluate(() => {
+          document
+            .querySelector("table#save button")
+            ?.scrollIntoView?.({ block: "center", inline: "nearest" });
+        })
+        .catch(() => {});
       await page.click("table#save button", { label: "save approved draft" });
       const saveDialogs = await handlePostSubmitModalsAndVerify(page, { isSaveDraft: true });
       if (shouldPersistState) {
@@ -1069,6 +1088,13 @@ async function executeMain() {
     }
 
     // Final send click (ONLY reached when dryRun=false && saveDraftOnly=false && all gates passed)
+    await page
+      .evaluate(() => {
+        document
+          .querySelector("table#send button")
+          ?.scrollIntoView?.({ block: "center", inline: "nearest" });
+      })
+      .catch(() => {});
     await page.click("table#send button", { label: "send approved email" });
     const sendDialogs = await handlePostSubmitModalsAndVerify(page, { isSaveDraft: false });
 

@@ -1608,11 +1608,12 @@ class TestDraftValidationAndSkillMetadata(unittest.TestCase):
 
     def test_skill_v020_version_and_gitignore_contracts(self) -> None:
         skill_text = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn('version: "0.2.0"', skill_text)
+        self.assertIn('version: "0.2.1"', skill_text)
         self.assertIn(SESSION_RETENTION_NOTICE, skill_text)
         self.assertIn("*/30 * * * *", skill_text)
         self.assertIn("kmmbox_rpa.mjs", skill_text)
         self.assertIn("session_manager.mjs", skill_text)
+        self.assertIn("qr_login.mjs", skill_text)
 
         gitignore_text = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
         self.assertIn("session-state.json", gitignore_text)
@@ -1647,6 +1648,7 @@ class TestRealEgoBrowserChromiumWarmTabE2E(unittest.TestCase):
     def test_multi_round_warm_tab_rpa_cdr_draft_keepalive_and_logout_in_chromium(self) -> None:
         pre_spaces = self._list_spaces()
         pre_space_ids = {s["id"] for s in pre_spaces}
+        iso_space = f"km-e2e-warm-{int(time.time() * 1000)}"
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = pathlib.Path(tmp)
@@ -1674,7 +1676,7 @@ class TestRealEgoBrowserChromiumWarmTabE2E(unittest.TestCase):
                     encoding="utf-8",
                 )
                 p1, out1 = self._ego_eval(
-                    f"await import('{rpa_uri}?op=list_mails&argsFile={args1.resolve().as_posix()}&deleteArgsFile=1&fixtureUrl={fixture_uri}&stateFile={state_q}');"
+                    f"await import('{rpa_uri}?op=list_mails&argsFile={args1.resolve().as_posix()}&deleteArgsFile=1&fixtureUrl={fixture_uri}&stateFile={state_q}&spaceName={iso_space}');"
                 )
                 self.assertEqual(p1.returncode, 0, out1)
                 r1 = self._parse_last_json_obj(out1)
@@ -1683,6 +1685,7 @@ class TestRealEgoBrowserChromiumWarmTabE2E(unittest.TestCase):
                 self.assertEqual(r1["sessionRetentionNotice"], SESSION_RETENTION_NOTICE)
                 warm_space_id = r1["taskSpaceId"]
                 self.assertNotEqual(warm_space_id, 0)
+                self.assertNotIn(warm_space_id, pre_space_ids, "Isolated E2E test must never claim pre-existing spaces")
                 self.assertFalse(args1.exists(), "deleteArgsFile=1 must delete scratch argsFile")
 
                 # Verify real Ego Lite flipped kept space ownership to 'user' with createdBy='agent'
@@ -1710,7 +1713,7 @@ class TestRealEgoBrowserChromiumWarmTabE2E(unittest.TestCase):
                     encoding="utf-8",
                 )
                 p2_miss, out2_miss = self._ego_eval(
-                    f"await import('{rpa_uri}?op=move_mails&argsFile={args_missing.resolve().as_posix()}&fixtureUrl={fixture_uri}&stateFile={state_q}');"
+                    f"await import('{rpa_uri}?op=move_mails&argsFile={args_missing.resolve().as_posix()}&fixtureUrl={fixture_uri}&stateFile={state_q}&spaceName={iso_space}');"
                 )
                 self.assertEqual(p2_miss.returncode, 2, out2_miss)
                 r2_miss = self._parse_last_json_obj(out2_miss)
@@ -1725,7 +1728,7 @@ class TestRealEgoBrowserChromiumWarmTabE2E(unittest.TestCase):
                     encoding="utf-8",
                 )
                 p2_ok, out2_ok = self._ego_eval(
-                    f"await import('{rpa_uri}?op=move_mails&argsFile={args_move_a.resolve().as_posix()}&fixtureUrl={fixture_uri}&stateFile={state_q}');"
+                    f"await import('{rpa_uri}?op=move_mails&argsFile={args_move_a.resolve().as_posix()}&fixtureUrl={fixture_uri}&stateFile={state_q}&spaceName={iso_space}');"
                 )
                 self.assertEqual(p2_ok.returncode, 0, out2_ok)
                 r2_ok = self._parse_last_json_obj(out2_ok)
@@ -1736,7 +1739,7 @@ class TestRealEgoBrowserChromiumWarmTabE2E(unittest.TestCase):
                 # Round 3: Stage 1 CDR on the SAME Warm Tab (out-of-range check + valid CDR extraction)
                 raw_cdr_out = tmp_dir / "raw-cdr.json"
                 p3_range, out3_range = self._ego_eval(
-                    f"await import('{cdr_uri}?row=99&out={raw_cdr_out.resolve().as_posix()}&fixtureUrl={fixture_uri}&stateFile={state_q}');"
+                    f"await import('{cdr_uri}?row=99&out={raw_cdr_out.resolve().as_posix()}&fixtureUrl={fixture_uri}&stateFile={state_q}&spaceName={iso_space}');"
                 )
                 self.assertEqual(p3_range.returncode, 2, out3_range)
                 r3_range = self._parse_last_json_obj(out3_range)
@@ -1745,7 +1748,7 @@ class TestRealEgoBrowserChromiumWarmTabE2E(unittest.TestCase):
                 self.assertTrue(r3_range["keptWarmTab"])
 
                 p3_ok, out3_ok = self._ego_eval(
-                    f"await import('{cdr_uri}?row=0&out={raw_cdr_out.resolve().as_posix()}&fixtureUrl={fixture_uri}&stateFile={state_q}');"
+                    f"await import('{cdr_uri}?row=0&out={raw_cdr_out.resolve().as_posix()}&fixtureUrl={fixture_uri}&stateFile={state_q}&spaceName={iso_space}');"
                 )
                 self.assertEqual(p3_ok.returncode, 0, out3_ok)
                 r3_ok = self._parse_last_json_obj(out3_ok)
@@ -1768,7 +1771,7 @@ class TestRealEgoBrowserChromiumWarmTabE2E(unittest.TestCase):
                     encoding="utf-8",
                 )
                 p3_list_a, out3_list_a = self._ego_eval(
-                    f"await import('{rpa_uri}?op=list_mails&argsFile={args_list_a.resolve().as_posix()}&fixtureUrl={fixture_uri}&stateFile={state_q}');"
+                    f"await import('{rpa_uri}?op=list_mails&argsFile={args_list_a.resolve().as_posix()}&fixtureUrl={fixture_uri}&stateFile={state_q}&spaceName={iso_space}');"
                 )
                 self.assertEqual(p3_list_a.returncode, 0, out3_list_a)
                 r3_list_a = self._parse_last_json_obj(out3_list_a)
@@ -1777,7 +1780,7 @@ class TestRealEgoBrowserChromiumWarmTabE2E(unittest.TestCase):
 
                 raw_cdr_a = tmp_dir / "raw-cdr-folder-a.json"
                 p3_cdr_a, out3_cdr_a = self._ego_eval(
-                    f"await import('{cdr_uri}?row=0&out={raw_cdr_a.resolve().as_posix()}&fixtureUrl={fixture_uri}&stateFile={state_q}');"
+                    f"await import('{cdr_uri}?row=0&out={raw_cdr_a.resolve().as_posix()}&fixtureUrl={fixture_uri}&stateFile={state_q}&spaceName={iso_space}');"
                 )
                 self.assertEqual(p3_cdr_a.returncode, 0, out3_cdr_a)
                 sanitized_a = cdr_sanitize.process_cdr_payload(
@@ -1798,7 +1801,7 @@ class TestRealEgoBrowserChromiumWarmTabE2E(unittest.TestCase):
 
                 # Verify dryRun=1 with stateFile reuses & retains the SAME Warm Tab without wiping spaceId
                 p4_dry, out4_dry = self._ego_eval(
-                    f"await import('{send_uri}?spec={spec_path.resolve().as_posix()}&hash={spec_obj['spec_sha256']}&dryRun=1&fixtureUrl={fixture_uri}&stateFile={state_q}');"
+                    f"await import('{send_uri}?spec={spec_path.resolve().as_posix()}&hash={spec_obj['spec_sha256']}&dryRun=1&fixtureUrl={fixture_uri}&stateFile={state_q}&spaceName={iso_space}');"
                 )
                 self.assertEqual(p4_dry.returncode, 0, out4_dry)
                 r4_dry = self._parse_last_json_obj(out4_dry)
@@ -1812,7 +1815,7 @@ class TestRealEgoBrowserChromiumWarmTabE2E(unittest.TestCase):
                 )
 
                 p4, out4 = self._ego_eval(
-                    f"await import('{send_uri}?spec={spec_path.resolve().as_posix()}&hash={spec_obj['spec_sha256']}&saveDraftOnly=1&fixtureUrl={fixture_uri}&stateFile={state_q}');"
+                    f"await import('{send_uri}?spec={spec_path.resolve().as_posix()}&hash={spec_obj['spec_sha256']}&saveDraftOnly=1&fixtureUrl={fixture_uri}&stateFile={state_q}&spaceName={iso_space}');"
                 )
                 self.assertEqual(p4.returncode, 0, out4)
                 r4 = self._parse_last_json_obj(out4)
@@ -1825,7 +1828,7 @@ class TestRealEgoBrowserChromiumWarmTabE2E(unittest.TestCase):
 
                 # Round 5A: Keep-Alive ALIVE on the SAME Warm Tab
                 p5, out5 = self._ego_eval(
-                    f"await import('{ka_uri}?fixtureUrl={fixture_uri}&stateFile={state_q}');"
+                    f"await import('{ka_uri}?fixtureUrl={fixture_uri}&stateFile={state_q}&spaceName={iso_space}');"
                 )
                 self.assertEqual(p5.returncode, 0, out5)
                 r5 = self._parse_last_json_obj(out5)
@@ -1853,7 +1856,7 @@ class TestRealEgoBrowserChromiumWarmTabE2E(unittest.TestCase):
                 self.assertEqual(snap["liveSends"], 0)
 
                 p5_exp, out5_exp = self._ego_eval(
-                    f"await import('{ka_uri}?fixtureUrl={fixture_uri}&stateFile={state_q}');"
+                    f"await import('{ka_uri}?fixtureUrl={fixture_uri}&stateFile={state_q}&spaceName={iso_space}');"
                 )
                 self.assertEqual(p5_exp.returncode, 2, out5_exp)
                 r5_exp = self._parse_last_json_obj(out5_exp)
@@ -1870,15 +1873,16 @@ class TestRealEgoBrowserChromiumWarmTabE2E(unittest.TestCase):
 
                 # Round 6: Re-verify new Warm Tab + Explicit Logout closes Warm Tab and writes USER_LOGGED_OUT
                 p6_re, out6_re = self._ego_eval(
-                    f"await import('{sm_uri}?op=verify&fixtureUrl={fixture_uri}&stateFile={state_q}');"
+                    f"await import('{sm_uri}?op=verify&fixtureUrl={fixture_uri}&stateFile={state_q}&spaceName={iso_space}');"
                 )
                 self.assertEqual(p6_re.returncode, 0, out6_re)
                 r6_re = self._parse_last_json_obj(out6_re)
                 self.assertEqual(r6_re["status"], "ACTIVE")
                 new_warm_id = r6_re["taskSpaceId"]
+                self.assertNotIn(new_warm_id, pre_space_ids)
 
                 p6, out6 = self._ego_eval(
-                    f"await import('{sm_uri}?op=logout&logoutUrl={logout_uri}&stateFile={state_q}');"
+                    f"await import('{sm_uri}?op=logout&logoutUrl={logout_uri}&stateFile={state_q}&spaceName={iso_space}');"
                 )
                 self.assertEqual(p6.returncode, 0, out6)
                 r6 = self._parse_last_json_obj(out6)
@@ -1906,6 +1910,7 @@ class TestRealEgoBrowserChromiumWarmTabE2E(unittest.TestCase):
         """Verifies keepalive.mjs yields (SKIPPED_BUSY) instead of crashing an active foreground round."""
         pre_spaces = self._list_spaces()
         pre_space_ids = {s["id"] for s in pre_spaces}
+        iso_space = f"km-e2e-race-{int(time.time() * 1000)}"
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = pathlib.Path(tmp)
@@ -1921,10 +1926,11 @@ class TestRealEgoBrowserChromiumWarmTabE2E(unittest.TestCase):
             try:
                 # 1. Boot Warm Tab via session_manager?op=verify
                 p_init, out_init = self._ego_eval(
-                    f"await import('{sm_uri}?op=verify&fixtureUrl={fixture_uri}&stateFile={state_q}');"
+                    f"await import('{sm_uri}?op=verify&fixtureUrl={fixture_uri}&stateFile={state_q}&spaceName={iso_space}');"
                 )
                 self.assertEqual(p_init.returncode, 0, out_init)
                 warm_id = self._parse_last_json_obj(out_init)["taskSpaceId"]
+                self.assertNotIn(warm_id, pre_space_ids)
 
                 # 2. Foreground process claims Warm Tab (ownership -> 'agent') and holds it for 1.8s
                 #    while concurrent keepalive.mjs cron fires at t=0.4s!
@@ -1936,7 +1942,7 @@ class TestRealEgoBrowserChromiumWarmTabE2E(unittest.TestCase):
                         f"const lock = await sm.acquireForegroundLock({json.dumps(state_q)}, 'fg_test'); "
                         "let t, pg; "
                         "try { "
-                        f"  const acq = await sm.acquireWarmSession({{ stateFilePath: {json.dumps(state_q)} }}); "
+                        f"  const acq = await sm.acquireWarmSession({{ stateFilePath: {json.dumps(state_q)}, spaceName: {json.dumps(iso_space)} }}); "
                         "  t = acq.task; pg = acq.page; "
                         "  await pg.waitForTimeout(1800); "
                         "  const nonce = await pg.evaluate(() => window.__bootNonce); "
@@ -1949,7 +1955,7 @@ class TestRealEgoBrowserChromiumWarmTabE2E(unittest.TestCase):
                 def keepalive_worker() -> None:
                     time.sleep(0.45)
                     race_results["ka"] = self._ego_eval(
-                        f"await import('{ka_uri}?fixtureUrl={fixture_uri}&stateFile={state_q}');"
+                        f"await import('{ka_uri}?fixtureUrl={fixture_uri}&stateFile={state_q}&spaceName={iso_space}');"
                     )
 
                 t_fg = threading.Thread(target=foreground_worker)
@@ -1979,7 +1985,7 @@ class TestRealEgoBrowserChromiumWarmTabE2E(unittest.TestCase):
                 self.assertEqual(p_claim_hold.returncode, 0, out_claim_hold)
 
                 p_ka_agent, out_ka_agent = self._ego_eval(
-                    f"await import('{ka_uri}?fixtureUrl={fixture_uri}&stateFile={state_q}');"
+                    f"await import('{ka_uri}?fixtureUrl={fixture_uri}&stateFile={state_q}&spaceName={iso_space}');"
                 )
                 self.assertEqual(p_ka_agent.returncode, 0, out_ka_agent)
                 r_ka_agent = self._parse_last_json_obj(out_ka_agent)
