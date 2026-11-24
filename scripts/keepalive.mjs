@@ -1,104 +1,242 @@
-// Standalone Keep-Alive script for 공직자통합메일 (kmmbox.korea.kr/mail/mainframe)
+// Standalone 30-Minute Keep-Alive script for 공직자통합메일 (korea-mail-handling v0.2.0)
+//
 // Run via:
 //   ego-browser nodejs -e "await import('file:///C:/Users/<user>/.gemini/config/skills/korea-mail-handling/scripts/keepalive.mjs')"
-// Safe for Space 0: uses a dedicated agent taskSpace and always cleans it up.
+//
+// Behavior in v0.2.0:
+// 1. Safe for Space 0: never touches Space 0 or user-created spaces.
+// 2. Warm Tab Reuse: claims & adopts the agent's kept Warm Tab (`ownership === "user" && createdBy === "agent"`)
+//    and extends via `POST /loginextend.json` WITHOUT destroying the Warm Tab (`finish({ keep: ["p1"] })`).
+// 3. Server Hard-Cap / Expiry Detection (~10h max life or 60m idle):
+//    When `/loginextend.json` returns HTML/non-JSON or `result !== true` (or auto-logout alert fires),
+//    writes `status: "DISCONNECTED_BY_SERVER"` and
+//    `reason: "서버 측 최대 세션 시간 경과 등으로 세션이 종료된 것으로 추정됨"`
+//    to `session-state.json`, closes the expired agent space, and sets `process.exitCode = 2`
+//    with `stopCronRecommended: true` so the agent kills the Keep-Alive cron (`manage_task` `kill`).
 
-async function dismissDialogIfPresent(page) {
-  try {
-    const info = await page.info();
-    if (info?.dialog) {
-      const msg = info.dialog.message || "";
-      await page.acceptDialog();
-      await page.waitForTimeout(800);
-      return msg;
-    }
-  } catch (err) {
-    if (err?.code === "EGO_PAGE_DIALOG_OPENED" || err?.name === "PageDialogOpenedError") {
-      await page.acceptDialog();
-      await page.waitForTimeout(800);
-      return err.dialog?.message || "dialog";
-    }
-    throw err;
+import {
+  DEFAULT_AGENT_SPACE_NAME,
+  SERVER_DISCONNECTED_REASON,
+  SESSION_RETENTION_NOTICE,
+  acquireWarmSession,
+  dismissDialogs,
+  dismissLoginIpInfoOverlay,
+  extendKmmboxSessionInPage,
+  finishWarmSpace,
+  isValidKmmboxAuthenticatedUrl,
+  readSessionState,
+  resetFinishGuardForTests,
+  resolveStateFilePath,
+  writeSessionState,
+} from "./session_manager.mjs?lib=1";
+
+function parseKeepAliveInputs() {
+  const params = new URL(import.meta.url).searchParams;
+  const stateFilePath = resolveStateFilePath(params.get("stateFile") || "");
+  const spaceIdRaw = params.get("spaceId");
+  const fixtureUrl = (params.get("fixtureUrl") || "").trim();
+  const keepOpenParam = params.get("keepOpen");
+  const keepOpen = keepOpenParam === null ? true : keepOpenParam !== "0";
+  const force = params.get("force") === "1";
+  const noExitCode = params.get("noExitCode") === "1";
+
+  if (fixtureUrl && !fixtureUrl.startsWith("file:///")) {
+    throw new Error("FIXTURE_URL_ERROR: fixtureUrl must be a local file:/// URL.");
   }
-  return null;
+
+  return { stateFilePath, spaceIdRaw, fixtureUrl, keepOpen, force, noExitCode };
 }
 
-const task = await taskSpace("korea-mail-keepalive");
-const page = task.page("p1");
+export async function runKeepAlive(overrides = null) {
+  const cfg = overrides ? { ...parseKeepAliveInputs(), ...overrides } : parseKeepAliveInputs();
+  const nowIso = new Date().toISOString();
 
-try {
-  await page.goto("https://kmmbox.korea.kr/mail/mainframe", { timeout: 20000 });
-  await page.waitForTimeout(1500);
-  const alertMsg = await dismissDialogIfPresent(page);
-  const currentUrl = await page.url();
+  // Respect explicit user logout: do not resurrect session or open tabs after USER_LOGGED_OUT
+  const priorState = await readSessionState(cfg.stateFilePath);
+  if (!cfg.force && priorState.status === "USER_LOGGED_OUT") {
+    const out = {
+      status: "USER_LOGGED_OUT",
+      sessionStatus: "USER_LOGGED_OUT",
+      extended: false,
+      action: "none",
+      reason: priorState.reason,
+      stopCronRecommended: true,
+      url: priorState.currentUrl,
+      alertMsg: null,
+      sessionTime: null,
+      timestamp: nowIso,
+    };
+    console.log(JSON.stringify(out));
+    if (!cfg.noExitCode && globalThis.process) {
+      globalThis.process.exitCode = 2;
+    }
+    return out;
+  }
 
-  const onMainframe =
-    !alertMsg &&
-    currentUrl.startsWith("https://kmmbox.korea.kr/mail/") &&
-    !currentUrl.includes("login");
+  const { task, page, reusedWarmTab } = await acquireWarmSession({
+    requestedSpaceId: cfg.spaceIdRaw,
+    stateFilePath: cfg.stateFilePath,
+    spaceName: DEFAULT_AGENT_SPACE_NAME,
+    createIfMissing: true,
+    preferSavedSpace: true,
+  });
 
-  if (!onMainframe) {
-    console.log(
-      JSON.stringify({
+  let shouldKeepWarm = false;
+  try {
+    const dialogMsgs = [];
+
+    if (cfg.fixtureUrl) {
+      const cur = await page.url();
+      if (cur !== cfg.fixtureUrl) {
+        await page.goto(cfg.fixtureUrl, { timeout: 15000 });
+        await page.waitForLoadState();
+        await page.waitForTimeout(200);
+      }
+      const d = await dismissDialogs(page);
+      dialogMsgs.push(...d.map((x) => x.message));
+    } else {
+      const preDialogs = await dismissDialogs(page);
+      dialogMsgs.push(...preDialogs.map((x) => x.message));
+
+      const currentUrl = await page.url();
+      if (dialogMsgs.length === 0 && !isValidKmmboxAuthenticatedUrl(currentUrl)) {
+        await page.goto("https://kmmbox.korea.kr/mail/mainframe", { timeout: 20000 });
+        await page.waitForTimeout(1500);
+        const navDialogs = await dismissDialogs(page);
+        dialogMsgs.push(...navDialogs.map((x) => x.message));
+      }
+    }
+
+    const activeUrl = await page.url();
+    const alertMsg = dialogMsgs.length > 0 ? dialogMsgs.join(" | ") : null;
+
+    const onValidPage = cfg.fixtureUrl
+      ? !alertMsg && !activeUrl.includes("#expired")
+      : !alertMsg && isValidKmmboxAuthenticatedUrl(activeUrl);
+
+    if (!onValidPage) {
+      shouldKeepWarm = false;
+      await writeSessionState(
+        {
+          status: "DISCONNECTED_BY_SERVER",
+          spaceId: null,
+          pageLabel: null,
+          currentUrl: activeUrl,
+          lastVerifiedAt: nowIso,
+          reason: SERVER_DISCONNECTED_REASON,
+        },
+        cfg.stateFilePath
+      );
+      const out = {
         status: "EXPIRED",
+        sessionStatus: "DISCONNECTED_BY_SERVER",
         extended: false,
         action: "none",
-        url: currentUrl,
+        taskSpaceId: task.spaceId,
+        reusedWarmTab,
+        keptWarmTab: false,
+        reason: SERVER_DISCONNECTED_REASON,
+        stopCronRecommended: true,
+        nextStep:
+          "서버 측 세션 종료가 감지되어 session-state.json에 DISCONNECTED_BY_SERVER를 기록했습니다. 활성 Keep-Alive 스케줄을 manage_task(Action='kill')로 중지하십시오.",
+        url: activeUrl,
         alertMsg,
         sessionTime: null,
-        timestamp: new Date().toISOString(),
-      })
-    );
-  } else {
-    // Call kmmbox's official session-extend endpoint (POST /loginextend.json),
-    // the same endpoint used by timeoutChecker.js's logoutExtend() and timeOutConfirm.
-    // Returns JSON {"result":true} when active, or HTML (non-JSON) when expired.
-    const meta = await page.evaluate(async () => {
-      const timeEl = document.querySelector("#session-time-view");
-      const sessionTime = timeEl ? (timeEl.textContent || "").trim() || null : null;
-
-      try {
-        const res = await fetch("/loginextend.json", {
-          method: "POST",
-          credentials: "same-origin",
-          headers: { "X-Requested-With": "XMLHttpRequest" },
-        });
-        const contentType = res.headers.get("content-type") || "";
-        const text = await res.text();
-        let extended = false;
-        if (res.ok && contentType.includes("json")) {
-          try {
-            const data = JSON.parse(text);
-            extended = data?.result === true;
-          } catch {
-            extended = false;
-          }
-        }
-        return { extended, sessionTime, httpStatus: res.status };
-      } catch (e) {
-        return { extended: false, sessionTime, httpStatus: null, error: String(e?.message || e) };
+        timestamp: nowIso,
+      };
+      console.log(JSON.stringify(out));
+      if (!cfg.noExitCode && globalThis.process) {
+        globalThis.process.exitCode = 2;
       }
-    });
+      return out;
+    }
 
-    const postAlert = await dismissDialogIfPresent(page);
+    await dismissLoginIpInfoOverlay(page);
+    const meta = await extendKmmboxSessionInPage(page);
+    const postDialogs = await dismissDialogs(page);
+    const postAlert = postDialogs.length > 0 ? postDialogs.map((x) => x.message).join(" | ") : null;
     const finalUrl = await page.url();
-    const isAlive =
-      meta.extended &&
-      finalUrl.startsWith("https://kmmbox.korea.kr/mail/") &&
-      !finalUrl.includes("login");
 
-    console.log(
-      JSON.stringify({
-        status: isAlive ? "ALIVE" : "EXPIRED",
-        extended: meta.extended,
-        action: meta.extended ? "loginextend" : "none",
+    const isAlive = cfg.fixtureUrl
+      ? Boolean(meta.extended) && !postAlert
+      : Boolean(meta.extended) && !postAlert && isValidKmmboxAuthenticatedUrl(finalUrl);
+
+    if (!isAlive) {
+      shouldKeepWarm = false;
+      await writeSessionState(
+        {
+          status: "DISCONNECTED_BY_SERVER",
+          spaceId: null,
+          pageLabel: null,
+          currentUrl: finalUrl,
+          lastVerifiedAt: nowIso,
+          reason: SERVER_DISCONNECTED_REASON,
+        },
+        cfg.stateFilePath
+      );
+      const out = {
+        status: "EXPIRED",
+        sessionStatus: "DISCONNECTED_BY_SERVER",
+        extended: false,
+        action: "none",
+        taskSpaceId: task.spaceId,
+        reusedWarmTab,
+        keptWarmTab: false,
+        reason: SERVER_DISCONNECTED_REASON,
+        stopCronRecommended: true,
+        nextStep:
+          "서버 측 세션 종료가 감지되어 session-state.json에 DISCONNECTED_BY_SERVER를 기록했습니다. 활성 Keep-Alive 스케줄을 manage_task(Action='kill')로 중지하십시오.",
         url: finalUrl,
         alertMsg: postAlert,
-        sessionTime: meta.sessionTime,
-        timestamp: new Date().toISOString(),
-      })
+        sessionTime: meta.sessionTime ?? null,
+        httpStatus: meta.httpStatus ?? null,
+        timestamp: nowIso,
+      };
+      console.log(JSON.stringify(out));
+      if (!cfg.noExitCode && globalThis.process) {
+        globalThis.process.exitCode = 2;
+      }
+      return out;
+    }
+
+    shouldKeepWarm = cfg.keepOpen;
+    await writeSessionState(
+      {
+        status: "ACTIVE",
+        spaceId: shouldKeepWarm ? task.spaceId : null,
+        pageLabel: shouldKeepWarm ? page.label || "p1" : null,
+        currentUrl: finalUrl,
+        lastVerifiedAt: nowIso,
+        lastExtendedAt: nowIso,
+        reason: null,
+      },
+      cfg.stateFilePath
     );
+
+    const out = {
+      status: "ALIVE",
+      sessionStatus: "ACTIVE",
+      extended: true,
+      action: "loginextend",
+      taskSpaceId: task.spaceId,
+      reusedWarmTab,
+      keptWarmTab: shouldKeepWarm,
+      sessionRetentionNotice: shouldKeepWarm ? SESSION_RETENTION_NOTICE : null,
+      stopCronRecommended: false,
+      url: finalUrl,
+      alertMsg: null,
+      sessionTime: meta.sessionTime ?? null,
+      timestamp: nowIso,
+    };
+    console.log(JSON.stringify(out));
+    return out;
+  } finally {
+    await finishWarmSpace(task, page, { keepOpen: shouldKeepWarm });
   }
-} finally {
-  await task.finish({ keep: [] });
+}
+
+export { resetFinishGuardForTests };
+
+if (new URL(import.meta.url).searchParams.get("lib") !== "1") {
+  await runKeepAlive();
 }

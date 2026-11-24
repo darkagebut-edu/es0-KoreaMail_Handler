@@ -25,6 +25,16 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
+import {
+  DEFAULT_AGENT_SPACE_NAME,
+  SERVER_DISCONNECTED_REASON,
+  SESSION_RETENTION_NOTICE,
+  acquireWarmSession,
+  finishWarmSpace,
+  resolveStateFilePath,
+  writeSessionState,
+} from "./session_manager.mjs?lib=1";
+
 const EXPECTED_SCHEMA = "korea-mail-send-spec/0.1.0";
 const VALID_ACTIONS = new Set(["compose", "reply", "replyall", "forward"]);
 const MAX_SUBJECT_LENGTH = 200;
@@ -49,6 +59,7 @@ function parseInputs() {
   const expectedHash = (urlParams.get("hash") || getArg("--hash") || "").trim().toLowerCase();
   const spaceIdRaw = urlParams.get("spaceId") ?? getArg("--space-id");
   const fixtureUrl = (urlParams.get("fixtureUrl") || getArg("--fixture-url") || "").trim();
+  const stateFileRaw = (urlParams.get("stateFile") || getArg("--state-file") || "").trim();
   const dryRun =
     urlParams.get("dryRun") === "1" || urlParams.get("mode") === "dry-run" || hasFlag("--dry-run");
   const saveDraftOnly =
@@ -59,7 +70,15 @@ function parseInputs() {
     urlParams.get("verifyOnly") === "1" ||
     urlParams.get("mode") === "verify-only" ||
     hasFlag("--verify-only");
-  const keepOpen = urlParams.get("keepOpen") === "1" || hasFlag("--keep-open");
+  const keepOpenParam = urlParams.get("keepOpen") ?? getArg("--keep-open");
+  const hasExplicitSpaceId =
+    spaceIdRaw !== null && spaceIdRaw !== undefined && String(spaceIdRaw).trim() !== "";
+  const isEphemeralFixture = Boolean((fixtureUrl || dryRun) && !hasExplicitSpaceId && !stateFileRaw);
+  const keepOpen = isEphemeralFixture
+    ? keepOpenParam === "1" || hasFlag("--keep-open")
+    : keepOpenParam === null
+      ? true
+      : keepOpenParam !== "0";
 
   if (fixtureUrl && !fixtureUrl.startsWith("file:///")) {
     throw new Error("SPEC_ARG_ERROR: fixtureUrl must be a local file:/// URL when provided.");
@@ -74,6 +93,9 @@ function parseInputs() {
     saveDraftOnly,
     verifyOnly,
     keepOpen,
+    isEphemeralFixture,
+    hasExplicitStateFile: Boolean(stateFileRaw),
+    stateFilePath: resolveStateFilePath(stateFileRaw),
   };
 }
 
@@ -218,12 +240,16 @@ export async function verifySpecAndAttachmentsOnDisk(specPath, expectedHash) {
     }
   }
   if (spec.to.length === 0) {
-    throw new Error("SPEC_SCHEMA_ERROR: 'to' must contain at least one recipient.");
+    throw new Error(
+      "DRAFT_NEEDS_RECIPIENT_OR_SUBJECT: SPEC_SCHEMA_ERROR: 'to' must contain at least one recipient (kmmbox mailwrite.js requires non-empty 'to' and 'subject' even for 임시저장)."
+    );
   }
 
   assertCleanString("subject", spec.subject, { allowNewlines: false });
   if (!spec.subject.trim()) {
-    throw new Error("SPEC_SCHEMA_ERROR: 'subject' cannot be empty.");
+    throw new Error(
+      "DRAFT_NEEDS_RECIPIENT_OR_SUBJECT: SPEC_SCHEMA_ERROR: 'subject' cannot be empty (kmmbox mailwrite.js requires non-empty 'to' and 'subject' even for 임시저장)."
+    );
   }
   if (spec.subject.trim().length > MAX_SUBJECT_LENGTH) {
     throw new Error(
@@ -494,12 +520,18 @@ async function handlePostSubmitModalsAndVerify(page, { isSaveDraft }) {
     );
   }
   if (modalStatus.blocked) {
+    if (/(받는 사람을 입력하세요|제목을 입력하세요)/.test(modalStatus.text || "")) {
+      throw new Error(`DRAFT_NEEDS_RECIPIENT_OR_SUBJECT: ${modalStatus.text}`);
+    }
     throw new Error(`SEND_BLOCKED_MODAL (${modalStatus.blocked}): ${modalStatus.text}`);
   }
 
   // 3. Check if any native alert reported a validation/server failure
   for (const d of allDialogs) {
     const msg = d.message || "";
+    if (d.type === "alert" && /(받는 사람을 입력하세요|제목을 입력하세요)/.test(msg)) {
+      throw new Error(`DRAFT_NEEDS_RECIPIENT_OR_SUBJECT: ${msg}`);
+    }
     if (
       d.type === "alert" &&
       /(유효하지 않는 주소|불가능|실패|초과|입력하세요|입력가능합니다)/.test(msg)
@@ -521,6 +553,9 @@ async function executeMain() {
     saveDraftOnly,
     verifyOnly,
     keepOpen,
+    isEphemeralFixture,
+    hasExplicitStateFile,
+    stateFilePath,
   } = parseInputs();
 
   // Gate 1: Full offline cryptographic & schema verification before touching any browser
@@ -561,36 +596,34 @@ async function executeMain() {
   }
 
   let task;
-  let createdEphemeralSpace = false;
+  let page;
+  let reusedWarmTab = false;
 
-  if (requestedSpaceId !== null) {
-    const spaces = await listTaskSpaces();
-    const entry = spaces.find((s) => s.id === requestedSpaceId);
-    if (!entry) {
-      throw new Error(`TaskSpace ${requestedSpaceId} does not exist.`);
+  if (isEphemeralFixture) {
+    const ephName = fixtureUrl
+      ? `korea-mail-send-fixture-${Date.now()}`
+      : `korea-mail-send-dryrun-${Date.now()}`;
+    task = await taskSpace(ephName);
+    if (task.spaceId === 0) {
+      throw new Error("Core Guardrail violation: resolved TaskSpace is 0.");
     }
-    if (entry.id === 0 || (entry.ownership === "user" && entry.createdBy === "user")) {
-      throw new Error(
-        `Core Guardrail violation: refusing to touch user-owned TaskSpace ${requestedSpaceId}.`
-      );
-    }
-    task = await taskSpace(requestedSpaceId);
-  } else if (fixtureUrl) {
-    task = await taskSpace("korea-mail-send-fixture");
-    createdEphemeralSpace = true;
-  } else if (dryRun) {
-    task = await taskSpace("korea-mail-send-dryrun");
-    createdEphemeralSpace = true;
+    const pages = await task.pages();
+    page = pages[0] ?? task.page("p1");
   } else {
-    task = await taskSpace("korea-mail-handling");
+    const acquired = await acquireWarmSession({
+      requestedSpaceId,
+      stateFilePath,
+      spaceName: DEFAULT_AGENT_SPACE_NAME,
+      createIfMissing: true,
+      preferSavedSpace: true,
+    });
+    task = acquired.task;
+    page = acquired.page;
+    reusedWarmTab = acquired.reusedWarmTab;
   }
 
-  if (task.spaceId === 0) {
-    throw new Error("Core Guardrail violation: resolved TaskSpace is 0.");
-  }
-
-  const pages = await task.pages();
-  const page = pages[0] ?? task.page("p1");
+  let shouldKeepWarm = keepOpen;
+  const shouldPersistState = !fixtureUrl || hasExplicitStateFile;
 
   try {
     if (fixtureUrl) {
@@ -614,14 +647,36 @@ async function executeMain() {
         !activeUrl.includes("login");
 
       if (!isLoggedIn) {
+        shouldKeepWarm = false;
+        if (shouldPersistState) {
+          await writeSessionState(
+            {
+              status: "DISCONNECTED_BY_SERVER",
+              spaceId: null,
+              pageLabel: null,
+              currentUrl: activeUrl,
+              lastVerifiedAt: new Date().toISOString(),
+              reason: SERVER_DISCONNECTED_REASON,
+            },
+            stateFilePath
+          );
+        }
         console.log(
           JSON.stringify({
+            ok: false,
             status: "SESSION_EXPIRED",
+            error_code: "SESSION_EXPIRED",
+            sessionStatus: "DISCONNECTED_BY_SERVER",
+            reason: SERVER_DISCONNECTED_REASON,
             taskSpaceId: task.spaceId,
             url: activeUrl,
             dialogMsgs: initDialogs.map((d) => d.message),
+            keptWarmTab: false,
           })
         );
+        if (globalThis.process) {
+          globalThis.process.exitCode = 2;
+        }
         return;
       }
     }
@@ -918,10 +973,27 @@ async function executeMain() {
     }
 
     if (dryRun) {
+      if (shouldPersistState) {
+        await writeSessionState(
+          {
+            status: "ACTIVE",
+            spaceId: shouldKeepWarm ? task.spaceId : null,
+            pageLabel: shouldKeepWarm ? page.label || "p1" : null,
+            currentUrl: await page.url(),
+            lastVerifiedAt: new Date().toISOString(),
+            reason: null,
+          },
+          stateFilePath
+        );
+      }
       console.log(
         JSON.stringify({
+          ok: true,
           status: "DRY_RUN_READY",
           taskSpaceId: task.spaceId,
+          reusedWarmTab,
+          keptWarmTab: shouldKeepWarm,
+          sessionRetentionNotice: shouldKeepWarm ? SESSION_RETENTION_NOTICE : null,
           spec_sha256: spec.spec_sha256,
           action: spec.action,
           verifiedDom: {
@@ -943,10 +1015,27 @@ async function executeMain() {
     if (saveDraftOnly) {
       await page.click("table#save button", { label: "save approved draft" });
       const saveDialogs = await handlePostSubmitModalsAndVerify(page, { isSaveDraft: true });
+      if (shouldPersistState) {
+        await writeSessionState(
+          {
+            status: "ACTIVE",
+            spaceId: shouldKeepWarm ? task.spaceId : null,
+            pageLabel: shouldKeepWarm ? page.label || "p1" : null,
+            currentUrl: await page.url(),
+            lastVerifiedAt: new Date().toISOString(),
+            reason: null,
+          },
+          stateFilePath
+        );
+      }
       console.log(
         JSON.stringify({
+          ok: true,
           status: "DRAFT_SAVED",
           taskSpaceId: task.spaceId,
+          reusedWarmTab,
+          keptWarmTab: shouldKeepWarm,
+          sessionRetentionNotice: shouldKeepWarm ? SESSION_RETENTION_NOTICE : null,
           spec_sha256: spec.spec_sha256,
           action: spec.action,
           carriedOverAttachments,
@@ -962,10 +1051,28 @@ async function executeMain() {
     await page.click("table#send button", { label: "send approved email" });
     const sendDialogs = await handlePostSubmitModalsAndVerify(page, { isSaveDraft: false });
 
+    if (shouldPersistState) {
+      await writeSessionState(
+        {
+          status: "ACTIVE",
+          spaceId: shouldKeepWarm ? task.spaceId : null,
+          pageLabel: shouldKeepWarm ? page.label || "p1" : null,
+          currentUrl: await page.url(),
+          lastVerifiedAt: new Date().toISOString(),
+          reason: null,
+        },
+        stateFilePath
+      );
+    }
+
     console.log(
       JSON.stringify({
+        ok: true,
         status: "SENT",
         taskSpaceId: task.spaceId,
+        reusedWarmTab,
+        keptWarmTab: shouldKeepWarm,
+        sessionRetentionNotice: shouldKeepWarm ? SESSION_RETENTION_NOTICE : null,
         spec_sha256: spec.spec_sha256,
         action: spec.action,
         to: spec.to,
@@ -979,9 +1086,7 @@ async function executeMain() {
       })
     );
   } finally {
-    if (createdEphemeralSpace && !keepOpen) {
-      await task.finish({ keep: [] });
-    }
+    await finishWarmSpace(task, page, { keepOpen: shouldKeepWarm });
   }
 }
 

@@ -7,8 +7,10 @@ __pycache__/
 .env
 .env.*
 
-# Ephemeral scratch / temp outputs (CDR raw AST, draft specs, QR captures)
+# Ephemeral scratch / temp outputs (CDR raw AST, draft specs, QR captures, runtime session state)
 scratch/
+session-state.json
+session-state*.json
 *.tmp
 *.bak
 *.log

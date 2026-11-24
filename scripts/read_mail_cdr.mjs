@@ -15,13 +15,24 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 
+import {
+  DEFAULT_AGENT_SPACE_NAME,
+  SERVER_DISCONNECTED_REASON,
+  SESSION_RETENTION_NOTICE,
+  acquireWarmSession,
+  finishWarmSpace,
+  resolveStateFilePath,
+  writeSessionState,
+} from "./session_manager.mjs?lib=1";
+
 function parseInputs() {
   const params = new URL(import.meta.url).searchParams;
   const outPathRaw = (params.get("out") || "").trim();
   const spaceIdParam = params.get("spaceId");
   const rowParam = params.get("row");
   const fixtureUrl = (params.get("fixtureUrl") || "").trim();
-  const keepOpen = params.get("keepOpen") === "1";
+  const stateFileRaw = (params.get("stateFile") || "").trim();
+  const keepOpenParam = params.get("keepOpen");
 
   if (!outPathRaw || !path.isAbsolute(outPathRaw)) {
     throw new Error(
@@ -50,7 +61,23 @@ function parseInputs() {
     }
   }
 
-  return { outPathRaw, requestedSpaceId, rowIndex, fixtureUrl, keepOpen };
+  const isEphemeralFixture = Boolean(fixtureUrl && requestedSpaceId === null && !stateFileRaw);
+  const keepOpen = isEphemeralFixture
+    ? keepOpenParam === "1"
+    : keepOpenParam === null
+      ? true
+      : keepOpenParam !== "0";
+
+  return {
+    outPathRaw,
+    requestedSpaceId,
+    rowIndex,
+    fixtureUrl,
+    keepOpen,
+    isEphemeralFixture,
+    hasExplicitStateFile: Boolean(stateFileRaw),
+    stateFilePath: resolveStateFilePath(stateFileRaw),
+  };
 }
 
 async function dismissDialogIfPresent(page) {
@@ -141,6 +168,18 @@ async function ensureMailListTabVisible(page) {
 async function openRowAndWaitForViewer(page, targetRow) {
   await ensureMailListTabVisible(page);
 
+  const visibleRows = await page.evaluate(
+    () => document.querySelectorAll("div.x-grid3-col-subject").length
+  );
+  if (targetRow >= visibleRows) {
+    const outOfRangeErr = new Error(
+      `MAIL_ROW_OUT_OF_RANGE: Requested row ${targetRow}, visible rows: ${visibleRows}.`
+    );
+    outOfRangeErr.errorCode = "MAIL_ROW_OUT_OF_RANGE";
+    outOfRangeErr.visibleRows = visibleRows;
+    throw outOfRangeErr;
+  }
+
   // Mark any existing viewer document so we can detect fresh iframe load
   await page.evaluate(() => {
     const ifr = document.querySelector("iframe#mail-viewpanel-r3-iframe");
@@ -188,35 +227,43 @@ async function openRowAndWaitForViewer(page, targetRow) {
 }
 
 async function executeMain() {
-  const { outPathRaw, requestedSpaceId, rowIndex, fixtureUrl, keepOpen } = parseInputs();
+  const {
+    outPathRaw,
+    requestedSpaceId,
+    rowIndex,
+    fixtureUrl,
+    keepOpen,
+    isEphemeralFixture,
+    hasExplicitStateFile,
+    stateFilePath,
+  } = parseInputs();
+
   let task;
-  let createdTemporaryFixtureSpace = false;
+  let page;
+  let reusedWarmTab = false;
 
-  if (fixtureUrl && requestedSpaceId === null) {
-    task = await taskSpace("korea-mail-cdr-fixture");
-    createdTemporaryFixtureSpace = true;
-  } else if (requestedSpaceId !== null) {
-    const spaces = await listTaskSpaces();
-    const entry = spaces.find((s) => s.id === requestedSpaceId);
-    if (!entry) {
-      throw new Error(`TaskSpace ${requestedSpaceId} does not exist.`);
+  if (isEphemeralFixture && !hasExplicitStateFile) {
+    task = await taskSpace(`korea-mail-cdr-fixture-${Date.now()}`);
+    if (task.spaceId === 0) {
+      throw new Error("Core Guardrail violation: resolved TaskSpace is 0.");
     }
-    if (entry.id === 0 || (entry.ownership === "user" && entry.createdBy === "user")) {
-      throw new Error(
-        `Core Guardrail violation: refusing to touch user-owned TaskSpace ${requestedSpaceId}.`
-      );
-    }
-    task = await taskSpace(requestedSpaceId);
+    const pages = await task.pages();
+    page = pages[0] ?? task.page("p1");
   } else {
-    task = await taskSpace("korea-mail-handling");
+    const acquired = await acquireWarmSession({
+      requestedSpaceId,
+      stateFilePath,
+      spaceName: DEFAULT_AGENT_SPACE_NAME,
+      createIfMissing: true,
+      preferSavedSpace: !isEphemeralFixture || hasExplicitStateFile,
+    });
+    task = acquired.task;
+    page = acquired.page;
+    reusedWarmTab = acquired.reusedWarmTab;
   }
 
-  if (task.spaceId === 0) {
-    throw new Error("Core Guardrail violation: resolved TaskSpace is 0.");
-  }
-
-  const pages = await task.pages();
-  const page = pages[0] ?? task.page("p1");
+  let shouldKeepWarm = keepOpen;
+  const shouldPersistState = !fixtureUrl || hasExplicitStateFile;
 
   try {
     if (fixtureUrl) {
@@ -243,14 +290,36 @@ async function executeMain() {
         postUrl.startsWith("https://kmmbox.korea.kr/mail/") &&
         !postUrl.includes("login");
       if (!isLoggedIn) {
+        shouldKeepWarm = false;
+        if (shouldPersistState) {
+          await writeSessionState(
+            {
+              status: "DISCONNECTED_BY_SERVER",
+              spaceId: null,
+              pageLabel: null,
+              currentUrl: postUrl,
+              lastVerifiedAt: new Date().toISOString(),
+              reason: SERVER_DISCONNECTED_REASON,
+            },
+            stateFilePath
+          );
+        }
         console.log(
           JSON.stringify({
+            ok: false,
             status: "SESSION_EXPIRED",
+            error_code: "SESSION_EXPIRED",
+            sessionStatus: "DISCONNECTED_BY_SERVER",
+            reason: SERVER_DISCONNECTED_REASON,
             taskSpaceId: task.spaceId,
             url: postUrl,
             alertMsg,
+            keptWarmTab: false,
           })
         );
+        if (globalThis.process) {
+          globalThis.process.exitCode = 2;
+        }
         return;
       }
 
@@ -871,10 +940,28 @@ async function executeMain() {
     const serialized = JSON.stringify(extracted, null, 2);
     await fs.writeFile(outPathRaw, serialized, "utf8");
 
+    if (shouldPersistState) {
+      await writeSessionState(
+        {
+          status: "ACTIVE",
+          spaceId: shouldKeepWarm ? task.spaceId : null,
+          pageLabel: shouldKeepWarm ? page.label || "p1" : null,
+          currentUrl: await page.url(),
+          lastVerifiedAt: new Date().toISOString(),
+          reason: null,
+        },
+        stateFilePath
+      );
+    }
+
     console.log(
       JSON.stringify({
+        ok: true,
         status: "CDR_RAW_EXTRACTED",
         taskSpaceId: task.spaceId,
+        reusedWarmTab,
+        keptWarmTab: shouldKeepWarm,
+        sessionRetentionNotice: shouldKeepWarm ? SESSION_RETENTION_NOTICE : null,
         rowIndex,
         outPath: outPathRaw,
         attachmentCount: extracted.metadataRaw?.attachments?.length || 0,
@@ -883,10 +970,43 @@ async function executeMain() {
           "Run scripts/cdr_sanitize.py on outPath. Do NOT call page.snapshot() while mail body is open.",
       })
     );
-  } finally {
-    if (createdTemporaryFixtureSpace && !keepOpen) {
-      await task.finish({ keep: [] });
+  } catch (err) {
+    if (err?.errorCode === "MAIL_ROW_OUT_OF_RANGE") {
+      if (shouldPersistState) {
+        await writeSessionState(
+          {
+            status: "ACTIVE",
+            spaceId: shouldKeepWarm ? task.spaceId : null,
+            pageLabel: shouldKeepWarm ? page.label || "p1" : null,
+            currentUrl: await page.url(),
+            lastVerifiedAt: new Date().toISOString(),
+            reason: null,
+          },
+          stateFilePath
+        );
+      }
+      console.log(
+        JSON.stringify({
+          ok: false,
+          status: "ERROR",
+          error_code: "MAIL_ROW_OUT_OF_RANGE",
+          message: err.message,
+          rowIndex,
+          visibleRows: err.visibleRows,
+          taskSpaceId: task.spaceId,
+          reusedWarmTab,
+          keptWarmTab: shouldKeepWarm,
+          sessionRetentionNotice: shouldKeepWarm ? SESSION_RETENTION_NOTICE : null,
+        })
+      );
+      if (globalThis.process) {
+        globalThis.process.exitCode = 2;
+      }
+      return;
     }
+    throw err;
+  } finally {
+    await finishWarmSpace(task, page, { keepOpen: shouldKeepWarm });
   }
 }
 

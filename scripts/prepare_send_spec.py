@@ -59,6 +59,10 @@ DATAMARK_BLOCK_RE = re.compile(r"(?:^|\n)\^ [^\n]+\n\^(?: [^\n]*)?(?:\n|$)")
 class SpecValidationError(ValueError):
     """Raised when an outgoing mail specification fails validation."""
 
+    def __init__(self, message: str, *, error_code: str = "SPEC_VALIDATION_ERROR") -> None:
+        super().__init__(message)
+        self.error_code = error_code
+
 
 def _assert_no_taint_markers(field_name: str, value: str, *, check_datamarks: bool = False) -> None:
     if TAINT_MARKER_RE.search(value):
@@ -312,18 +316,30 @@ def build_send_spec(
 
     to_list = normalize_recipient_list(to_raw)
     if not to_list:
-        raise SpecValidationError("At least one valid 'to' recipient address is required.")
+        raise SpecValidationError(
+            "DRAFT_NEEDS_RECIPIENT_OR_SUBJECT: At least one valid 'to' recipient address is required "
+            "(kmmbox mailwrite.js requires non-empty 'to' and 'subject' even for 임시저장).",
+            error_code="DRAFT_NEEDS_RECIPIENT_OR_SUBJECT",
+        )
     cc_list = normalize_recipient_list(cc_raw)
     bcc_list = normalize_recipient_list(bcc_raw)
 
     if subject_raw is None:
-        raise SpecValidationError("Subject is required.")
+        raise SpecValidationError(
+            "DRAFT_NEEDS_RECIPIENT_OR_SUBJECT: Subject is required "
+            "(kmmbox mailwrite.js requires non-empty 'to' and 'subject' even for 임시저장).",
+            error_code="DRAFT_NEEDS_RECIPIENT_OR_SUBJECT",
+        )
     _assert_no_taint_markers("subject", str(subject_raw))
     if "\r" in str(subject_raw) or "\n" in str(subject_raw):
         raise SpecValidationError("Subject must be single-line (CR/LF rejected).")
     clean_subject = sanitize_unicode(str(subject_raw), allow_newlines=False).strip()
     if not clean_subject:
-        raise SpecValidationError("Subject cannot be empty after sanitization.")
+        raise SpecValidationError(
+            "DRAFT_NEEDS_RECIPIENT_OR_SUBJECT: Subject cannot be empty after sanitization "
+            "(kmmbox mailwrite.js requires non-empty 'to' and 'subject' even for 임시저장).",
+            error_code="DRAFT_NEEDS_RECIPIENT_OR_SUBJECT",
+        )
     if len(clean_subject) > MAX_SUBJECT_LENGTH:
         raise SpecValidationError(
             f"Subject exceeds kmmbox limit of {MAX_SUBJECT_LENGTH} characters (length: {len(clean_subject)})."
@@ -559,7 +575,19 @@ def main(argv: list[str] | None = None) -> int:
             allow_forwarded_attachments=allow_fwd_att,
         )
     except SpecValidationError as exc:
-        print(f"[SPEC_VALIDATION_ERROR] {exc}", file=sys.stderr)
+        print(f"[{exc.error_code}] {exc}", file=sys.stderr)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "status": "ERROR",
+                        "error_code": exc.error_code,
+                        "message": str(exc),
+                    },
+                    ensure_ascii=False,
+                )
+            )
         return 2
 
     out_path = args.out.expanduser().resolve()
