@@ -1,4 +1,4 @@
-# es0-KoreaMail_Handler (`es0-koreamail-handler`)
+# es0-KoreaMail_Handler 
 
 공직자통합메일(`https://mail.korea.kr` / `https://kmmbox.korea.kr`) 및 주소록(`/card/mainframe`)을 **Antigravity + `ego-browser`** 환경에서 외부 메신저·써드파티 서버 없이 세션 내부만으로 안전하고 빠르게 제어하는 전용 스킬입니다(PC 및 스마트폰 Web Remote 접속 모두 지원).
 
